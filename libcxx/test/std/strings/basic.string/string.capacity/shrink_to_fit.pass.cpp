@@ -18,7 +18,7 @@
 
 template <class S>
 TEST_CONSTEXPR_CXX20 void
-test(S s)
+test(S& s)
 {
     typename S::size_type old_cap = s.capacity();
     S s0 = s;
