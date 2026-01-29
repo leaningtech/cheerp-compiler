@@ -531,7 +531,7 @@ void CheerpWriter::compileAllocation(const DynamicAllocInfo & info)
 	POINTER_KIND result = PA.getPointerKindAssert(info.getInstruction());
 	const ConstantInt* constantOffset = PA.getConstantOffsetForPointer(info.getInstruction());
 	bool needsDowncastArray = isa<StructType>(t) && globalDeps.needsDowncastArray(cast<StructType>(t));
-	bool needsRegular = result==REGULAR && !constantOffset;
+	bool needsRegular = (result==REGULAR || result==BYTE_LAYOUT) && !constantOffset;
 	assert(result != SPLIT_REGULAR || constantOffset);
 
 	if(needsRegular)
