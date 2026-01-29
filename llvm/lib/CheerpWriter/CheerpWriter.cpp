@@ -1862,8 +1862,7 @@ int CheerpWriter::getHeapShiftForType(Type* et)
 	}
 	else
 	{
-		llvm::errs() << "Unsupported heap access for  type " << *et << "\n";
-		llvm::report_fatal_error("Unsupported code found, please report a bug", false);
+		shift = 0;
 	}
 	return shift;
 }
@@ -1902,8 +1901,8 @@ int CheerpWriter::compileHeapForType(Type* et)
 	}
 	else
 	{
-		llvm::errs() << "Unsupported heap access for  type " << *et << "\n";
-		llvm::report_fatal_error("Unsupported code found, please report a bug", false);
+		stream << "null";
+		shift = 0;
 	}
 	return shift;
 }
