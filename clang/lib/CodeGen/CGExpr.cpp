@@ -31,6 +31,8 @@
 #include "clang/Basic/SourceManager.h"
 #include "llvm/ADT/Hashing.h"
 #include "llvm/ADT/StringExtras.h"
+#include "clang/Sema/SemaDiagnostic.h"
+#include "llvm/Cheerp/AddressSpaces.h"
 #include "llvm/IR/DataLayout.h"
 #include "llvm/IR/Intrinsics.h"
 #include "llvm/IR/LLVMContext.h"
@@ -4472,6 +4474,8 @@ LValue CodeGenFunction::EmitLValueForField(LValue base,
     }
   }
 
+  bool asmjs = field->getParent()->hasAttr<AsmJSAttr>();
+
   unsigned RecordCVR = base.getVRQualifiers();
   if (rec->isUnion()) {
     // For unions, there is no pointer adjustment.
@@ -4494,14 +4498,14 @@ LValue CodeGenFunction::EmitLValueForField(LValue base,
 
     if (FieldType->isReferenceType())
       addr = Builder.CreateElementBitCast(
-          addr, CGM.getTypes().ConvertTypeForMem(FieldType), field->getName());
+          addr, CGM.getTypes().ConvertTypeForMemInSection(FieldType, asmjs), field->getName());
   } else if (!CGM.getTarget().isByteAddressable() &&
              // Cheerp: a zero-sized field ([[no_unique_address]] of an empty
              // type) has no LLVM field, emitAddrOfFieldStorage handles it
              !field->isZeroSize(getContext()) &&
              CGM.getTypes().getCGRecordLayout(rec).getLLVMFieldNo(field) == 0xffffffff) {
     // Cheerp: If the first member is a struct we want to collapse it into the parent, and we use upcast_collapsed to access it
-    addr = GenerateUpcastCollapsed(addr, CGM.getTypes().ConvertTypeForMem(FieldType), addr.getAddressSpace());
+    addr = GenerateUpcastCollapsed(addr, CGM.getTypes().ConvertTypeForMemInSection(FieldType, asmjs), addr.getAddressSpace());
   } else {
     if (!IsInPreservedAIRegion &&
         (!getDebugInfo() || !rec->hasAttr<BPFPreserveAccessIndexAttr>()))
@@ -4530,7 +4534,7 @@ LValue CodeGenFunction::EmitLValueForField(LValue base,
   // will need a bitcast if the LLVM type laid out doesn't match the desired
   // type.
   addr = Builder.CreateElementBitCast(
-      addr, CGM.getTypes().ConvertTypeForMem(FieldType), field->getName());
+      addr, CGM.getTypes().ConvertTypeForMemInSection(FieldType, asmjs), field->getName());
 
   if (field->hasAttr<AnnotateAttr>())
     addr = EmitFieldAnnotations(field, addr);
@@ -5497,8 +5501,19 @@ RValue CodeGenFunction::EmitCall(QualType CalleeType, const CGCallee &OrigCallee
   EmitCallArgs(Args, dyn_cast<FunctionProtoType>(FnType), E->arguments(),
                E->getDirectCallee(), /*ParamsToSkip*/ 0, Order);
 
+  bool asmjs = false;
+  if (getContext().getLangOpts().Cheerp) {
+    LangAS CalleeAS = PointeeType.getAddressSpace();
+    if (CalleeAS != LangAS::Default) {
+      asmjs = CalleeAS == LangAS::cheerp_wasm;
+    } else if (auto *CalleeDecl = dyn_cast_or_null<FunctionDecl>(TargetDecl)) {
+      asmjs = CalleeDecl->hasAttr<AsmJSAttr>();
+    } else {
+      asmjs = isAsmJSContext();
+    }
+  }
   const CGFunctionInfo &FnInfo = CGM.getTypes().arrangeFreeFunctionCall(
-      Args, FnType, /*ChainCall=*/Chain);
+      Args, FnType, /*ChainCall=*/Chain, asmjs);
 
   // C99 6.5.2.2p6:
   //   If the expression that denotes the called function has a type

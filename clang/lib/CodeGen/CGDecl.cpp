@@ -259,6 +259,8 @@ llvm::Constant *CodeGenModule::getOrCreateStaticVarDecl(
   else
     Name = getStaticDeclName(*this, D);
 
+  CodeGenTypes::CheerpSectionScope SectionScope(getTypes(),
+                                                D.hasAttr<AsmJSAttr>());
   llvm::Type *LTy = getTypes().ConvertTypeForMem(Ty);
   LangAS AS = GetGlobalVarAddressSpace(&D);
   unsigned TargetAS = getContext().getTargetAddressSpace(AS);

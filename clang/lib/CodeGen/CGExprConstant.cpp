@@ -25,12 +25,22 @@
 #include "clang/Basic/Builtins.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/Sequence.h"
+#include "llvm/Cheerp/Utility.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DataLayout.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/GlobalVariable.h"
 using namespace clang;
 using namespace CodeGen;
+
+// CHEERP: The null value of a field has the type its record sees
+static llvm::Constant *emitNullFieldForMemory(ConstantEmitter &Emitter,
+                                              const RecordDecl *RD,
+                                              QualType T) {
+  CodeGenTypes::CheerpSectionScope SectionScope(Emitter.CGM.getTypes(),
+                                                RD->hasAttr<AsmJSAttr>());
+  return Emitter.emitNullForMemory(T);
+}
 
 //===----------------------------------------------------------------------===//
 //                            ConstantAggregateBuilder
@@ -786,7 +796,7 @@ bool ConstStructBuilder::Build(InitListExpr *ILE, const RecordDecl *RD, bool All
 
     llvm::Constant *EltInit =
         Init ? Emitter.tryEmitPrivateForMemory(Init, Field->getType())
-             : Emitter.emitNullForMemory(Field->getType());
+             : emitNullFieldForMemory(Emitter, RD, Field->getType());
     if (!EltInit)
       return false;
 
@@ -987,37 +997,16 @@ bool ConstStructBuilder::UpdateStruct(ConstantEmitter &Emitter,
 //===----------------------------------------------------------------------===//
 
 static bool isAsmJSContext(CodeGenModule &CGM, CodeGenFunction *CGF, const Expr *E) {
-  if (!CGM.getLangOpts().Cheerp) {
-    return false;
-  } else if (CGF && CGF->CurFn) {
-    return CGF->isAsmJSContext();
-  } else if (CGM.getInitializedGlobalDecl()->getDecl()) {
-    return CGM.getInitializedGlobalDecl()->getDecl()->hasAttr<AsmJSAttr>();
-  } else {
-    if (E) {
-      llvm::errs() << "Could not determine the context of this expression:\n";
-      E->dump();
-    } else {
-      llvm::errs() << "Could not determine the current context\n";
-    }
-    llvm::report_fatal_error("please report a bug");
-  }
+  return CGM.getTypes().isAsmJS();
 }
 
 static void applyAsmJSAttributeFromContext(CodeGenModule &CGM, CodeGenFunction *CGF, const Expr *E, llvm::GlobalVariable* GV)
 {
   // CHEERP: if the current global declaration has the asmjs attribute,
   // all the additional globals produced should be in the asmjs section too
-  if (CGF && CGF->CurFn) {
-    if (CGF->isAsmJSContext())
+  bool asmjs = isAsmJSContext(CGM, CGF, E);
+  if (asmjs) {
       GV->setSection("asmjs");
-  } else if (CGM.getInitializedGlobalDecl()->getDecl()) {
-    if (CGM.getInitializedGlobalDecl()->getDecl()->hasAttr<AsmJSAttr>())
-      GV->setSection("asmjs");
-  } else {
-    llvm::errs() << "This string literal does not come from a global nor a function: ";
-    E->dump();
-    llvm::report_fatal_error("please report a bug");
   }
 }
 
@@ -2576,6 +2565,8 @@ static llvm::Constant *EmitNullConstantForBase(CodeGenModule &CGM,
 static llvm::Constant *EmitNullConstant(CodeGenModule &CGM,
                                         const RecordDecl *record,
                                         bool asCompleteObject) {
+  CodeGenTypes::CheerpSectionScope SectionScope(CGM.getTypes(),
+                                                record->hasAttr<AsmJSAttr>());
   const CGRecordLayout &layout = CGM.getTypes().getCGRecordLayout(record);
   llvm::StructType *structure =
     (asCompleteObject ? layout.getLLVMType()
