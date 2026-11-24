@@ -34,7 +34,9 @@ PreservedAnalyses CallConstructorsPass::run(llvm::Module &M, llvm::ModuleAnalysi
 	bool isCheerpOS = triple.isCheerpOS();
 	bool useUtilityThread = !LowerAtomics && !isWasmStandalone && !isCheerpOS;
 	FunctionType* Ty = FunctionType::get(Type::getVoidTy(M.getContext()), false);
-	Function* StartFunction = cast<Function>(M.getOrInsertFunction("_start", Ty).getCallee());
+	// NOTE: the entry point is in the default section of the target, whichever section main is in
+	CheerpAS StartAS = CheerpAS(getCheerpDefaultFunctionAS(triple));
+	Function* StartFunction = getOrCreateFunction(M, Ty, "_start", StartAS);
 	if (!StartFunction->empty())
 		return PreservedAnalyses::all();
 
@@ -44,7 +46,7 @@ PreservedAnalyses CallConstructorsPass::run(llvm::Module &M, llvm::ModuleAnalysi
 	Function* StartPreThread = nullptr;
 	if (useUtilityThread)
 	{
-		StartPreThread = cast<Function>(M.getOrInsertFunction("_startPreThread", Ty).getCallee());
+		StartPreThread = getOrCreateFunction(M, Ty, "_startPreThread", StartAS);
 		BasicBlock* StartPreThreadEntry = BasicBlock::Create(M.getContext(),"entry", StartPreThread);
 		Builder.SetInsertPoint(StartPreThreadEntry);
 	}
@@ -52,12 +54,11 @@ PreservedAnalyses CallConstructorsPass::run(llvm::Module &M, llvm::ModuleAnalysi
 	if (LinearOutput == LinearOutputTy::Wasm)
 	{
 		// Here we declare the memory_init function, which will be called by _start.
-		Function* memoryInit = cast<Function>(M.getOrInsertFunction("__memory_init", Ty).getCallee());
-		memoryInit->setSection("asmjs");
+		Function* memoryInit = getOrCreateFunction(M, Ty, "__memory_init", CheerpAS::Wasm);
 		Builder.CreateCall(Ty, memoryInit);
 	}
 	// Add a call to initialise the tls to _start.
-	Function* cheerpInitTls = cast<Function>(M.getOrInsertFunction("__cheerp_init_tls", Ty).getCallee());
+	Function* cheerpInitTls = getOrCreateFunction(M, Ty, "__cheerp_init_tls", StartAS);
 	Builder.CreateCall(Ty, cheerpInitTls);
 
 	Function* GetEnviron = M.getFunction("__syscall_main_environ");
@@ -71,22 +72,26 @@ PreservedAnalyses CallConstructorsPass::run(llvm::Module &M, llvm::ModuleAnalysi
 	if (useUtilityThread)
 	{
 		// If -pthread is passed, add a call to spawnUtility to setup the utility thread.
-		Function* spawnUtility = cast<Function>(M.getOrInsertFunction("spawnUtility", Ty).getCallee());
+		Function* spawnUtility = getOrCreateFunction(M, Ty, "spawnUtility", CheerpAS::Client);
 		Builder.CreateCall(Ty, spawnUtility);
 		Builder.CreateRetVoid();
 		Builder.SetInsertPoint(StartEntry);
 	}
 
 	Function* Main = getMainFunction(M);
-	if (isWasmStandalone || (Main && Main->getSection() == "asmjs"))
-	{
-		StartFunction->setSection("asmjs");
-		if (useUtilityThread)
-			StartPreThread->setSection("asmjs");
-	}
 	if (Main)
 	{
 		Value* ExitCode = nullptr;
+		// NOTE: the arguments of a main in the other section are built by a
+		// function of that section. Such a main gets no arguments and an empty environment
+		Function* MainNoArgs = nullptr;
+		if (Main->arg_size() && Main->getAddressSpace() != StartFunction->getAddressSpace())
+		{
+			FunctionType* NoArgsTy = FunctionType::get(Main->getReturnType(), false);
+			MainNoArgs = Function::Create(NoArgsTy, GlobalValue::InternalLinkage, Main->getAddressSpace(), "__cheerp_main_noargs", &M);
+			MainNoArgs->setSection(Main->getSection());
+			Builder.SetInsertPoint(BasicBlock::Create(M.getContext(), "entry", MainNoArgs));
+		}
 		if (Main->arg_size())
 		{
 			if (Main->arg_size() != 2 && Main->arg_size() != 3)
@@ -126,8 +131,9 @@ PreservedAnalyses CallConstructorsPass::run(llvm::Module &M, llvm::ModuleAnalysi
 				else
 				{
 					unsigned AS = EnvTy->getPointerAddressSpace();
-					Env = Builder.CreateAlloca(Builder.getInt8Ty()->getPointerTo(AS));
-					Builder.CreateStore(ConstantPointerNull::get(Builder.getInt8Ty()->getPointerTo(AS)), Env);
+					Type* EnvElemTy = Builder.getInt8Ty()->getPointerTo(AS);
+					Env = Builder.CreateAlloca(EnvElemTy, AS);
+					Builder.CreateStore(ConstantPointerNull::get(cast<PointerType>(EnvElemTy)), Env);
 				}
 
 
@@ -141,6 +147,15 @@ PreservedAnalyses CallConstructorsPass::run(llvm::Module &M, llvm::ModuleAnalysi
 		else
 		{
 			ExitCode = Builder.CreateCall(Main->getFunctionType(), Main);
+		}
+		if (MainNoArgs)
+		{
+			if (ExitCode->getType()->isVoidTy())
+				Builder.CreateRetVoid();
+			else
+				Builder.CreateRet(ExitCode);
+			Builder.SetInsertPoint(StartEntry);
+			ExitCode = Builder.CreateCall(MainNoArgs->getFunctionType(), MainNoArgs);
 		}
 		if (!LowerAtomics || isWasmStandalone)
 		{
