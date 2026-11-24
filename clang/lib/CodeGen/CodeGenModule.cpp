@@ -4004,7 +4004,7 @@ llvm::Constant *CodeGenModule::GetOrCreateMultiVersionResolver(GlobalDecl GD) {
 llvm::Constant *CodeGenModule::GetOrCreateLLVMFunction(
     StringRef MangledName, llvm::Type *Ty, GlobalDecl GD, bool ForVTable,
     bool DontDefer, bool IsThunk, llvm::AttributeList ExtraAttrs,
-    ForDefinition_t IsForDefinition) {
+    ForDefinition_t IsForDefinition, unsigned AS) {
   const Decl *D = GD.getDecl();
 
   // Any attempts to use a MultiVersion function should result in retrieving
@@ -4092,8 +4092,23 @@ llvm::Constant *CodeGenModule::GetOrCreateLLVMFunction(
     IsIncompleteFunction = true;
   }
 
+  if (getLangOpts().Cheerp && !getLangOpts().OpenCL) {
+    const FunctionDecl *FD = cast_or_null<FunctionDecl>(D);
+    if (FD && (FD->hasAttr<AsmJSAttr>() || FD->hasAttr<GenericJSAttr>())) {
+      bool asmjs = FD->hasAttr<AsmJSAttr>();
+      LangAS DefaultAS = asmjs? LangAS::cheerp_wasm : LangAS::cheerp_client;
+      AS =  Context.getTargetAddressSpace(Context.getCheerpTypeAddressSpace(FD->getType(), DefaultAS));
+    } else if (AS == std::numeric_limits<unsigned>::max()) {
+      // NOTE: a function with no declaration, or with a declaration that has
+      // no section (a builtin), is one of the runtime library, which is in
+      // the default section of the target
+      AS = cheerp::getCheerpFunctionAS(this->DefaultAS);
+    }
+  } else if (AS == std::numeric_limits<unsigned>::max()) {
+    AS = getDataLayout().getProgramAddressSpace();
+  }
   llvm::Function *F =
-      llvm::Function::Create(FTy, llvm::Function::ExternalLinkage,
+      llvm::Function::Create(FTy, llvm::Function::ExternalLinkage, AS,
                              Entry ? StringRef() : MangledName, &getModule());
 
   // If we already created a function with the same mangled name (but different
@@ -4279,7 +4294,7 @@ GetRuntimeFunctionDecl(ASTContext &C, StringRef Name) {
 llvm::FunctionCallee
 CodeGenModule::CreateRuntimeFunction(llvm::FunctionType *FTy, StringRef Name,
                                      llvm::AttributeList ExtraAttrs, bool Local,
-                                     bool AssumeConvergent) {
+                                     bool AssumeConvergent, unsigned AS) {
   if (AssumeConvergent) {
     ExtraAttrs =
         ExtraAttrs.addFnAttribute(VMContext, llvm::Attribute::Convergent);
@@ -4288,7 +4303,7 @@ CodeGenModule::CreateRuntimeFunction(llvm::FunctionType *FTy, StringRef Name,
   llvm::Constant *C =
       GetOrCreateLLVMFunction(Name, FTy, GlobalDecl(), /*ForVTable=*/false,
                               /*DontDefer=*/false, /*IsThunk=*/false,
-                              ExtraAttrs);
+                              ExtraAttrs, NotForDefinition, AS);
 
   if (auto *F = dyn_cast<llvm::Function>(C)) {
     if (F->empty()) {

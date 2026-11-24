@@ -465,8 +465,12 @@ CodeGenFunction::EmitCXXMemberPointerCallExpr(const CXXMemberCallExpr *E,
 
   CallArgList Args;
 
-  QualType ThisType =
-    getContext().getPointerType(getContext().getTagDeclType(RD));
+  QualType ThisType = getContext().getTagDeclType(RD);
+
+  if (getLangOpts().Cheerp)
+    ThisType = getContext().getAddrSpaceQualType(ThisType, getContext().getCheerpTypeAddressSpace(RD));
+
+  ThisType = getContext().getPointerType(ThisType);
 
   // Push the this ptr.
   Args.add(RValue::get(ThisPtrForCall), ThisType);
@@ -1356,7 +1360,7 @@ static RValue EmitNewDeleteCall(CodeGenFunction &CGF,
   // NOTE: genericjs will emit an error if this is true, but we have to be careful not to crash
   bool unsafe_new = allocType.isNull();
   if (unsafe_new) {
-    allocType = CGF.getContext().CharTy;
+    allocType = CGF.getContext().getAddrSpaceQualType(CGF.getContext().CharTy, LangAS::cheerp_wasm);
   }
   if (IsArray) {
     if (const CXXRecordDecl* RD = allocType->getAsCXXRecordDecl())
@@ -1385,7 +1389,8 @@ static RValue EmitNewDeleteCall(CodeGenFunction &CGF,
       origFunc = CalleePtr;
     }
     llvm::Type* elementType = CGF.ConvertTypeForMem(retType->getPointeeType());
-    CallOrInvoke = cheerp::createCheerpAllocate(CGF.Builder, origFunc, elementType, Args[0].getKnownRValue().getScalarVal(), 0, use_array);
+    unsigned AS = CGF.getContext().getCheerpTypeTargetAddressSpace(allocType, asmjs);
+    CallOrInvoke = cheerp::createCheerpAllocate(CGF.Builder, origFunc, elementType, Args[0].getKnownRValue().getScalarVal(), AS, use_array);
     RV = RValue::get(CallOrInvoke);
   }
   else if(IsDelete && cheerp && !(asmjs && (user_defined_new || fancy_new)))

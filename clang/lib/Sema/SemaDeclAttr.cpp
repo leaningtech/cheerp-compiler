@@ -9591,6 +9591,7 @@ NamedDecl *Sema::DeclClonePragmaWeak(NamedDecl *ND, const IdentifierInfo *II,
     if (VD->getQualifier())
       cast<VarDecl>(NewD)->setQualifierInfo(VD->getQualifierLoc());
   }
+  MaybeInjectCheerpModeAttr(NewD, ND);
   return NewD;
 }
 
@@ -9667,6 +9668,30 @@ void Sema::MaybeInjectCheerpModeAttr(Decl* D, const Decl* inheritFrom) {
     D->addAttr(AsmJSAttr::CreateImplicit(Context, D->getBeginLoc(), AttributeCommonInfo::AS_GNU, AsmJSSpelling));
   } else if (attributeToAdd == cheerp::CheerpAttributeToAdd::GenericJS) {
       D->addAttr(GenericJSAttr::CreateImplicit(Context, D->getBeginLoc(), AttributeCommonInfo::AS_GNU, GenericJSAttr::CXX11_cheerp_genericjs));
+  }
+}
+
+void Sema::InjectCheerpDefaultModeAttr(Decl *D) {
+  if (!LangOpts.Cheerp || D->hasAttr<AsmJSAttr>() || D->hasAttr<GenericJSAttr>())
+    return;
+  switch (LangOpts.getCheerpDefaultEnv()) {
+  case LangOptions::CheerpDefaultEnvMode::Wasm: {
+    cheerp::checksOnAsmJSAttributeInjection(*this, D);
+    auto Spelling =
+        LangOpts.getCheerpLinearOutput() == LangOptions::CHEERP_LINEAR_OUTPUT_AsmJs
+            ? AsmJSAttr::CXX11_cheerp_asmjs
+            : AsmJSAttr::CXX11_cheerp_wasm;
+    D->addAttr(AsmJSAttr::CreateImplicit(Context, D->getBeginLoc(),
+                                         AttributeCommonInfo::AS_GNU, Spelling));
+    break;
+  }
+  case LangOptions::CheerpDefaultEnvMode::GenericJS:
+    D->addAttr(GenericJSAttr::CreateImplicit(
+        Context, D->getBeginLoc(), AttributeCommonInfo::AS_GNU,
+        GenericJSAttr::CXX11_cheerp_genericjs));
+    break;
+  default:
+    break;
   }
 }
 

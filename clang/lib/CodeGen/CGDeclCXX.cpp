@@ -120,7 +120,7 @@ static void EmitDeclDestroy(CodeGenFunction &CGF, const VarDecl &D,
     CXXDestructorDecl *Dtor = Record->getDestructor();
 
     Func = CGM.getAddrAndTypeOfCXXStructor(GlobalDecl(Dtor, Dtor_Complete));
-    if (CGF.getContext().getLangOpts().OpenCL) {
+    if (CGF.getContext().getLangOpts().OpenCL || CGF.getContext().getLangOpts().Cheerp) {
       auto DestAS =
           CGM.getTargetCodeGenInfo().getAddrSpaceOfCxaAtexitPtrParam();
       auto DestTy = CGF.getTypes().ConvertType(Type)->getPointerTo(
@@ -430,7 +430,15 @@ void CodeGenFunction::EmitCXXGuardedInitBranch(llvm::Value *NeedsInit,
 llvm::Function *CodeGenModule::CreateGlobalInitOrCleanUpFunction(
     llvm::FunctionType *FTy, const Twine &Name, const CGFunctionInfo &FI,
     SourceLocation Loc, bool TLS, llvm::GlobalVariable::LinkageTypes Linkage) {
-  llvm::Function *Fn = llvm::Function::Create(FTy, Linkage, Name, &getModule());
+
+  unsigned AS = 0;
+  if (getLangOpts().Cheerp)
+    AS = cheerp::getCheerpFunctionASForSection(FI.isAsmJS());
+  llvm::Function *Fn = llvm::Function::Create(FTy, Linkage, AS, Name, &getModule());
+
+  if (FI.isAsmJS()) {
+    Fn->setSection("asmjs");
+  }
 
   if (!getLangOpts().AppleKext && !TLS) {
     // Set the section if needed.
@@ -1160,8 +1168,6 @@ llvm::Function *CodeGenFunction::generateDestroyHelper(
   llvm::FunctionType *FTy = CGM.getTypes().GetFunctionType(FI);
   llvm::Function *fn = CGM.CreateGlobalInitOrCleanUpFunction(
       FTy, "__cxx_global_array_dtor", FI, VD->getLocation());
-  if (getContext().getTargetInfo().getTriple().isCheerpWasm())
-    fn->setSection("asmjs");
 
   CurEHLocation = VD->getBeginLoc();
 

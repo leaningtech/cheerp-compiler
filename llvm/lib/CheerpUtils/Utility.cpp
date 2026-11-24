@@ -688,7 +688,7 @@ CallInst* createCheerpAllocate(IRBuilderBase& Builder,
 	unsigned AS,
 	bool use_array)
 {
-	PointerType* PtrTy = Builder.getInt8PtrTy();
+	PointerType* PtrTy = Builder.getInt8PtrTy(unsigned(CheerpAS::Wasm));
 	auto Intr = use_array? Intrinsic::cheerp_allocate_array : Intrinsic::cheerp_allocate;
 	Type* retTy = elementType? elementType->getPointerTo(AS) : Builder.getInt8PtrTy(AS);
 	Type* Tys[] = { retTy };
@@ -708,7 +708,7 @@ llvm::CallInst* createCheerpReallocate(llvm::IRBuilderBase& Builder,
 	llvm::Value* ptrArg,
 	llvm::Value* sizeArg)
 {
-	PointerType* PtrTy = Builder.getInt8PtrTy();
+	PointerType* PtrTy = Builder.getInt8PtrTy(unsigned(CheerpAS::Wasm));
 	unsigned AS = cast<PointerType>(ptrArg->getType())->getAddressSpace();
 	Type* retTy = elementType? elementType->getPointerTo(AS) : Builder.getInt8PtrTy(AS);
 	Type* Tys[] = { retTy, ptrArg->getType() };
@@ -729,7 +729,7 @@ llvm::CallInst* createCheerpDeallocate(llvm::IRBuilderBase& Builder,
 	llvm::Type* elementType,
 	llvm::Value* ptrArg)
 {
-	PointerType* PtrTy = Builder.getInt8PtrTy();
+	PointerType* PtrTy = Builder.getInt8PtrTy(unsigned(CheerpAS::Wasm));
 	Type* Tys[] = { ptrArg->getType() };
 	Constant* origFuncArg = origFunc?
 		(Constant*)Builder.CreatePointerBitCastOrAddrSpaceCast(origFunc, PtrTy) :

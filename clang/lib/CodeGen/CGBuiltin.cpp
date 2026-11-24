@@ -141,8 +141,10 @@ llvm::Constant *CodeGenModule::getBuiltinLibFunction(const FunctionDecl *FD,
       Name = Context.BuiltinInfo.getName(BuiltinID) + 10;
   }
 
+  // CHEERP: NOTE: the library function is in the default section of the
+  // target, whether or not the builtin that names it has a section
   llvm::FunctionType *Ty =
-    cast<llvm::FunctionType>(getTypes().ConvertType(FD->getType()));
+    cast<llvm::FunctionType>(getTypes().ConvertTypeInSection(FD->getType(), getTriple().isCheerpWasm()));
 
   return GetOrCreateLLVMFunction(Name, Ty, D, /*ForVTable=*/false);
 }
@@ -3444,7 +3446,7 @@ RValue CodeGenFunction::EmitBuiltinExpr(const GlobalDecl GD, unsigned BuiltinID,
         QualType returnType=retCE->getType();
         Tys[0] = ConvertType(returnType);
         elementType = ConvertTypeForMem(returnType->getPointeeType());
-        unsigned AS = getContext().getTargetAddressSpace(returnType->getPointeeType().getAddressSpace());
+        unsigned AS = getContext().getCheerpTypeTargetAddressSpace(returnType->getPointeeType(), asmjs);
         CallBase* CB = cheerp::createCheerpAllocate(Builder, nullptr, elementType, Size, AS);
         return RValue::get(CB);
       }
@@ -12761,10 +12763,10 @@ Value *CodeGenFunction::EmitCheerpBuiltinExpr(unsigned BuiltinID,
         CGM.getDiags().Report(E->getBeginLoc(), diag::err_cheerp_alloc_requires_cast);
         return 0;
       }
-      AS = getContext().getTargetAddressSpace(E->getType()->getPointeeType().getAddressSpace());
+      AS = (unsigned)cheerp::CheerpAS::Wasm;
     } else {
       elementType = ConvertTypeForMem(retCE->getType()->getPointeeType());
-      AS = getContext().getTargetAddressSpace(retCE->getType()->getPointeeType().getAddressSpace());
+      AS = getContext().getCheerpTypeTargetAddressSpace(retCE->getType()->getPointeeType(), asmjs);
     }
     llvm::Constant* Malloc = nullptr;
     // in Wasm, we pass the original allocation function as argument 0
@@ -12790,10 +12792,10 @@ Value *CodeGenFunction::EmitCheerpBuiltinExpr(unsigned BuiltinID,
         CGM.getDiags().Report(E->getBeginLoc(), diag::err_cheerp_alloc_requires_cast);
         return 0;
       }
-      AS = getContext().getTargetAddressSpace(E->getType()->getPointeeType().getAddressSpace());
+      AS = (unsigned)cheerp::CheerpAS::Wasm;
     } else {
       elementType = ConvertTypeForMem(retCE->getType()->getPointeeType());
-      AS = getContext().getTargetAddressSpace(retCE->getType()->getPointeeType().getAddressSpace());
+      AS = getContext().getCheerpTypeTargetAddressSpace(retCE->getType()->getPointeeType(), asmjs);
     }
     llvm::Constant* Malloc = nullptr;
     // in Wasm, we pass the original allocation function as argument 0
@@ -12874,7 +12876,7 @@ Value *CodeGenFunction::EmitCheerpBuiltinExpr(unsigned BuiltinID,
       Builder.CreateCondBr(opIsNull, mallocBlock, reallocBlock);
       Builder.SetInsertPoint(mallocBlock);
 
-      unsigned AS = getContext().getTargetAddressSpace(reallocType->getPointeeType().getAddressSpace());
+      unsigned AS = getContext().getCheerpTypeTargetAddressSpace(reallocType->getPointeeType(), asmjs);
       CallBase* mallocRet = cheerp::createCheerpAllocate(Builder, nullptr, elementType, Ops[1], AS);
       Builder.CreateBr(endBlock);
       Builder.SetInsertPoint(reallocBlock);
@@ -12909,7 +12911,10 @@ Value *CodeGenFunction::EmitCheerpBuiltinExpr(unsigned BuiltinID,
     // because the pointer may have come from Wasm originally
     bool isGenericJSStruct = elementType && elementType->isStructTy() && !cast<llvm::StructType>(elementType)->hasAsmJS();
     if (asmjs || !isGenericJSStruct) {
-      Free = cast<llvm::Constant>(CGM.getModule().getOrInsertFunction("free", VoidTy, Int8PtrTy).getCallee());
+
+      // NOTE: free is in the default section of the target, like the rest of the runtime library
+      Free = cheerp::getOrCreateFunction(CGM.getModule(), llvm::FunctionType::get(VoidTy, {Int8PtrTy}, false), "free",
+                                         cheerp::CheerpAS(cheerp::getCheerpFunctionAS(DefaultAS)));
     }
     llvm::CallBase* CB = cheerp::createCheerpDeallocate(Builder, Free, elementType, Ops[0]);
     return CB;
