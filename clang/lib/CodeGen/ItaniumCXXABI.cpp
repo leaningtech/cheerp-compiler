@@ -1369,15 +1369,32 @@ static llvm::FunctionCallee getAllocateExceptionFn(CodeGenModule &CGM) {
   return CGM.CreateRuntimeFunction(FTy, "__cxa_allocate_exception");
 }
 
+// CHEERP: Whether the exception runtime of the wasm section handles an
+// exception of this type.
+// NOTE: a record is handled by the runtime of its own section, so that the
+// object and its destructor are passed in their own address spaces. Any other
+// type by the runtime of the section that throws or catches it
+static bool isExceptionHandledInWasm(CodeGenFunction &CGF, QualType Ty) {
+  if (const RecordType *RT = Ty->getAs<RecordType>())
+    return RT->getDecl()->hasAttr<AsmJSAttr>();
+  return CGF.isAsmJSContext();
+}
+
 static llvm::FunctionCallee getThrowFn(CodeGenModule &CGM, bool asmjs) {
   // void __cxa_throw(void *thrown_exception, std::type_info *tinfo,
   //                  void (*dest) (void *));
 
-  llvm::Type *Args[3] = { CGM.Int8PtrTy, CGM.Int8PtrTy, CGM.Int8PtrTy };
+  // CHEERP: NOTE: the type info is in the default address space of the target,
+  // whatever the section of the function that throws
+  llvm::Type *Args[3] = { CGM.getVoidPtrTy(asmjs), CGM.Int8PtrTy, CGM.getVoidPtrTy(asmjs, true /*forFunc*/) };
   llvm::FunctionType *FTy =
     llvm::FunctionType::get(CGM.VoidTy, Args, /*isVarArg=*/false);
 
-  return CGM.CreateRuntimeFunction(FTy, asmjs ? "__cxa_throw_wasm" : "__cxa_throw");
+  unsigned FnAS = CGM.getLangOpts().Cheerp
+                      ? Args[2]->getPointerAddressSpace()
+                      : CGM.getDataLayout().getProgramAddressSpace();
+  return CGM.CreateRuntimeFunction(FTy, asmjs ? "__cxa_throw_wasm" : "__cxa_throw",
+                                   llvm::AttributeList(), false, false, FnAS);
 }
 
 static llvm::Function* getExceptionDestructorThunk(CodeGenModule& CGM, llvm::Constant* DestC, bool asmjs) {
@@ -1388,13 +1405,15 @@ static llvm::Function* getExceptionDestructorThunk(CodeGenModule& CGM, llvm::Con
   }
   StringRef DestName = Dest->getName();
   auto ThunkName = llvm::Twine("_ExThunk_",DestName).str();
-  llvm::FunctionType* Ty = llvm::FunctionType::get(CGM.VoidTy, CGM.VoidPtrTy, false);
+  llvm::FunctionType* Ty = llvm::FunctionType::get(CGM.VoidTy, CGM.getVoidPtrTy(asmjs), false);
   llvm::Function* Thunk = CGM.getModule().getFunction(ThunkName);
   if (Thunk) {
     assert(!Thunk->empty());
     return Thunk;
   }
-  Thunk = llvm::Function::Create(Ty, llvm::Function::LinkOnceODRLinkage, ThunkName, &CGM.getModule());
+  unsigned AS = cheerp::getCheerpFunctionASForSection(asmjs);
+
+  Thunk = llvm::Function::Create(Ty, llvm::Function::LinkOnceODRLinkage, AS, ThunkName, &CGM.getModule());
   if (asmjs)
 	Thunk->setSection("asmjs");
   llvm::BasicBlock* Entry = llvm::BasicBlock::Create(CGM.getLLVMContext(), "entry", Thunk);
@@ -1411,12 +1430,12 @@ void ItaniumCXXABI::emitThrow(CodeGenFunction &CGF, const CXXThrowExpr *E) {
   llvm::Type *SizeTy = CGF.ConvertType(getContext().getSizeType());
   uint64_t TypeSize = getContext().getTypeSizeInChars(ThrowType).getQuantity();
 
+  bool asmjs = isExceptionHandledInWasm(CGF, ThrowType);
   llvm::Type* elemTy = nullptr;
-
-  if (!CGM.getTarget().isByteAddressable()) {
+  if (CGM.getLangOpts().Cheerp) {
     elemTy = CGM.getTypes().ConvertType(ThrowType);
     if(elemTy->isPointerTy())
-      elemTy = CGM.VoidPtrTy;
+      elemTy = CGM.getVoidPtrTy(asmjs);
   }
 
   llvm::CallInst* ExceptionPtr = nullptr;
@@ -1442,7 +1461,8 @@ void ItaniumCXXABI::emitThrow(CodeGenFunction &CGF, const CXXThrowExpr *E) {
 
       origFunc = cast<llvm::Constant>(CGF.CGM.CreateRuntimeFunction(MallocTy, "malloc").getCallee());
     }
-    ExceptionPtr = cheerp::createCheerpAllocate(CGF.Builder, origFunc, elemTy, Size);
+    unsigned AS = cheerp::getCheerpDataASForSection(asmjs);
+    ExceptionPtr = cheerp::createCheerpAllocate(CGF.Builder, origFunc, elemTy, Size, AS);
   } else {
     llvm::FunctionCallee AllocExceptionFn = getAllocateExceptionFn(CGM);
     ExceptionPtr = CGF.EmitNounwindRuntimeCall(
@@ -1450,11 +1470,11 @@ void ItaniumCXXABI::emitThrow(CodeGenFunction &CGF, const CXXThrowExpr *E) {
 
   }
   CharUnits ExnAlign = CGF.getContext().getExnObjectAlignment();
-  if(!CGM.getTarget().isByteAddressable() && ThrowType->isPointerType())
-    CGF.EmitTypedPtrExprToExn(E->getSubExpr(), Address(ExceptionPtr, CGM.Int8PtrTy, ExnAlign));
+  if(CGM.getLangOpts().Cheerp && ThrowType->isPointerType())
+    CGF.EmitTypedPtrExprToExn(E->getSubExpr(), Address(ExceptionPtr, CGM.getVoidPtrTy(asmjs), ExnAlign));
   else
     CGF.EmitAnyExprToExn(
-      E->getSubExpr(), Address(ExceptionPtr, CGM.getTarget().isByteAddressable() ? CGM.Int8Ty : CGM.getTypes().ConvertType(ThrowType), ExnAlign));
+      E->getSubExpr(), Address(ExceptionPtr, CGM.getLangOpts().Cheerp ? CGM.getTypes().ConvertType(ThrowType) : CGM.Int8Ty , ExnAlign));
 
   // Now throw the exception.
   llvm::Value *TypeInfo = CGM.GetAddrOfRTTIDescriptor(ThrowType,
@@ -1469,20 +1489,19 @@ void ItaniumCXXABI::emitThrow(CodeGenFunction &CGF, const CXXThrowExpr *E) {
       CXXDestructorDecl *DtorD = Record->getDestructor();
       Dtor = CGM.getAddrOfCXXStructor(GlobalDecl(DtorD, Dtor_Complete));
       // CHEERP: We need to use a thunk that takes a void* and casts to the correct type
-      if(!CGM.getTarget().isByteAddressable()) {
+      if(CGM.getLangOpts().Cheerp) {
         bool asmjs = DtorD->hasAttr<AsmJSAttr>();
         Dtor = getExceptionDestructorThunk(CGM, Dtor, asmjs);
       }
-      Dtor = llvm::ConstantExpr::getBitCast(Dtor, CGM.Int8PtrTy);
+      Dtor = llvm::ConstantExpr::getBitCast(Dtor, CGM.getVoidPtrTy(asmjs, /*forFunc=*/true));
     }
   }
-  if (!Dtor) Dtor = llvm::Constant::getNullValue(CGM.Int8PtrTy);
+  if (!Dtor) Dtor = llvm::Constant::getNullValue(CGM.getVoidPtrTy(asmjs, /*forFunc=*/true));
 
   TypeInfo = CGF.Builder.CreateBitCast(TypeInfo, CGM.Int8PtrTy);
 
   llvm::Value* ExPtr = CGF.Builder.CreateBitCast(ExceptionPtr, CGM.Int8PtrTy);
   llvm::Value *args[] = { ExPtr, TypeInfo, Dtor };
-  bool asmjs = CGF.isAsmJSContext();
   CGF.EmitNoreturnRuntimeCallOrInvoke(getThrowFn(CGM, asmjs), args);
 }
 
@@ -4934,8 +4953,11 @@ static llvm::FunctionCallee getBeginCatchFn(CodeGenModule &CGM, bool asmjs) {
   llvm::Type* RetTy = CGM.Int8PtrTy;
   llvm::Type* ArgTy = CGM.Int8PtrTy;
   const char* name = "__cxa_begin_catch";
+  unsigned FnAS = CGM.getDataLayout().getProgramAddressSpace();
   if (CGM.getLangOpts().Cheerp) {
     ArgTy = CGM.Int32Ty;
+    RetTy = CGM.getVoidPtrTy(asmjs);
+    FnAS = cheerp::getCheerpFunctionAS(RetTy->getPointerAddressSpace());
     if (asmjs)
       name = "__cxa_begin_catch_wasm";
   }
@@ -4943,7 +4965,7 @@ static llvm::FunctionCallee getBeginCatchFn(CodeGenModule &CGM, bool asmjs) {
   llvm::FunctionType *FTy = llvm::FunctionType::get(
       RetTy, ArgTy, /*isVarArg=*/false);
 
-  return CGM.CreateRuntimeFunction(FTy, name);
+  return CGM.CreateRuntimeFunction(FTy, name, llvm::AttributeList(), false, false, FnAS);
 }
 
 static llvm::FunctionCallee getEndCatchFn(CodeGenModule &CGM) {
@@ -5004,8 +5026,10 @@ namespace {
 /// \param EndMightThrow - true if __cxa_end_catch might throw
 static llvm::Value *CallBeginCatch(CodeGenFunction &CGF,
                                    llvm::Value *Exn,
-                                   bool EndMightThrow) {
-  bool asmjs = CGF.isAsmJSContext();
+                                   bool EndMightThrow,
+                                   QualType CaughtType = QualType()) {
+  bool asmjs = CaughtType.isNull() ? CGF.isAsmJSContext()
+                                   : isExceptionHandledInWasm(CGF, CaughtType);
   llvm::CallInst *call =
     CGF.EmitNounwindRuntimeCall(getBeginCatchFn(CGF.CGM, asmjs), Exn);
 
@@ -5034,7 +5058,7 @@ static void InitCatchParam(CodeGenFunction &CGF,
     bool EndCatchMightThrow = CaughtType->isRecordType();
 
     // __cxa_begin_catch returns the adjusted object pointer.
-    llvm::Value *AdjustedExn = CallBeginCatch(CGF, Exn, EndCatchMightThrow);
+    llvm::Value *AdjustedExn = CallBeginCatch(CGF, Exn, EndCatchMightThrow, CaughtType);
 
     // We have no way to tell the personality function that we're
     // catching by reference, so if we're catching a pointer,
@@ -5148,7 +5172,7 @@ static void InitCatchParam(CodeGenFunction &CGF,
   // that means a trivial copy is okay.
   const Expr *copyExpr = CatchParam.getInit();
   if (!copyExpr) {
-    llvm::Value *rawAdjustedExn = CallBeginCatch(CGF, Exn, true);
+    llvm::Value *rawAdjustedExn = CallBeginCatch(CGF, Exn, true, CatchType);
     llvm::Type *PtrTy = LLVMCatchTy->getPointerTo(rawAdjustedExn->getType()->getPointerAddressSpace());
     Address adjustedExn(CGF.Builder.CreateBitCast(rawAdjustedExn, PtrTy),
                         LLVMCatchTy, caughtExnAlignment);
@@ -5158,7 +5182,7 @@ static void InitCatchParam(CodeGenFunction &CGF,
     return;
   }
 
-  bool asmjs = CGF.isAsmJSContext();
+  bool asmjs = isExceptionHandledInWasm(CGF, CatchType);
   // We have to call __cxa_get_exception_ptr to get the adjusted
   // pointer before copying.
   llvm::CallInst *rawAdjustedExn =
@@ -5194,7 +5218,7 @@ static void InitCatchParam(CodeGenFunction &CGF,
   opaque.pop();
 
   // Finally we can call __cxa_begin_catch.
-  CallBeginCatch(CGF, Exn, true);
+  CallBeginCatch(CGF, Exn, true, CatchType);
 }
 
 /// Begins a catch statement by initializing the catch variable and
@@ -5300,7 +5324,9 @@ llvm::CallInst *
 ItaniumCXXABI::emitTerminateForUnexpectedException(CodeGenFunction &CGF,
                                                    llvm::Value *Exn) {
   // In C++, we want to call __cxa_begin_catch() before terminating.
-  if (Exn) {
+  // Cheerp: The WebAssemblyCXXABI skips this (see below), and since it raises
+  // the question of the address space of the exception, for now we skip it too
+  if (Exn && !CGF.getLangOpts().Cheerp) {
     assert(CGF.CGM.getLangOpts().CPlusPlus);
     return CGF.EmitNounwindRuntimeCall(getClangCallTerminateFn(CGF.CGM), Exn);
   }
