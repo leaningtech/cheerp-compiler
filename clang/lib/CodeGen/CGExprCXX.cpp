@@ -2340,8 +2340,12 @@ static llvm::Value *EmitTypeidFromVTable(CodeGenFunction &CGF, const Expr *E,
 }
 
 llvm::Value *CodeGenFunction::EmitCXXTypeidExpr(const CXXTypeidExpr *E) {
+  unsigned AS = 0;
+  if (getLangOpts().Cheerp) {
+    AS = cheerp::getCheerpDefaultDataAS(getTarget().getTriple());
+  }
   llvm::Type *StdTypeInfoPtrTy =
-    ConvertType(E->getType())->getPointerTo();
+    ConvertType(E->getType())->getPointerTo(AS);
 
   if (E->isTypeOperand()) {
     llvm::Constant *TypeInfo =

@@ -661,9 +661,14 @@ void CGRecordLowering::computeVolatileBitfields() {
 
 void CGRecordLowering::accumulateVPtrs() {
   if (Layout.hasOwnVFPtr()) {
-    llvm::Type* VFPtrTy = Types.getTarget().isByteAddressable() ?
-                          llvm::FunctionType::get(getIntNType(32), /*isVarArg=*/true)->getPointerTo()->getPointerTo() :
-                          Types.GetVTableBaseType(RD->hasAttr<AsmJSAttr>())->getPointerTo();
+    llvm::Type* VFPtrTy = nullptr;
+    if (Types.getContext().getLangOpts().Cheerp) {
+      bool asmjs = D->hasAttr<AsmJSAttr>();
+      unsigned AS = cheerp::getCheerpDataASForSection(asmjs);
+      VFPtrTy = Types.GetVTableBaseType(asmjs)->getPointerTo(AS);
+    } else {
+      VFPtrTy = llvm::FunctionType::get(getIntNType(32), /*isVarArg=*/true)->getPointerTo()->getPointerTo();
+    }
     Members.push_back(MemberInfo(CharUnits::Zero(), MemberInfo::VFPtr, VFPtrTy));
   }
   if (Layout.hasOwnVBPtr())
