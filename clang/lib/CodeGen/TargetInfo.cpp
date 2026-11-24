@@ -10223,6 +10223,7 @@ public:
     if (Ty->isVoidType() || !Ty->isIncompleteType()) {
       // The C++ ABI only makes more classes indirect (computeInfo).
       AI = IsReturn ? classifyReturnType(Ty) : classifyArgumentType(Ty);
+      setIndirectAddrSpace(AI, Ty, CGT.isAsmJS());
       return true;
     }
     // Any other aggregate is indirect, whatever its layout: the layout only
@@ -10230,10 +10231,17 @@ public:
     if (!Ty->isRecordType() || (IsReturn && isReturnedDirectly(Ty)))
       return false;
     AI = ABIArgInfo::getIndirect(CharUnits::One());
+    setIndirectAddrSpace(AI, Ty, CGT.isAsmJS());
     return true;
   }
 
 private:
+  // NOTE: an indirect value is passed in the address space of its type
+  void setIndirectAddrSpace(ABIArgInfo &AI, QualType Ty, bool AsmJS) const {
+    if (AI.isIndirect())
+      AI.setIndirectAddrSpace(
+          getContext().getCheerpTypeTargetAddressSpace(Ty, AsmJS));
+  }
   static bool isReturnedDirectly(QualType RetTy) {
     if(auto* RT = RetTy->getAsStructureType()) {
       if(auto* RD = RT->getAsCXXRecordDecl()) {
@@ -10258,8 +10266,11 @@ private:
   void computeInfo(CGFunctionInfo &FI) const override {
     if (!getCXXABI().classifyReturnType(FI))
       FI.getReturnInfo() = classifyReturnType(FI.getReturnType());
-    for (auto &Arg : FI.arguments())
+    setIndirectAddrSpace(FI.getReturnInfo(), FI.getReturnType(), FI.isAsmJS());
+    for (auto &Arg : FI.arguments()) {
       Arg.info = classifyArgumentType(Arg.type);
+      setIndirectAddrSpace(Arg.info, Arg.type, FI.isAsmJS());
+    }
   }
 };
 

@@ -113,10 +113,10 @@ llvm::AllocaInst *CodeGenFunction::CreateTempAlloca(llvm::Type *Ty,
                                                     const Twine &Name,
                                                     llvm::Value *ArraySize,
                                                     uint32_t AS) {
+  AS = AS == std::numeric_limits<uint32_t>::max()? CGM.getDataLayout().getAllocaAddrSpace() : AS;
   if (ArraySize)
-    return Builder.CreateAlloca(Ty, ArraySize, Name);
-  return new llvm::AllocaInst(Ty, AS == 0? CGM.getDataLayout().getAllocaAddrSpace() : AS,
-                              ArraySize, Name, AllocaInsertPt);
+    return Builder.CreateAlloca(Ty, AS, ArraySize, Name);
+  return new llvm::AllocaInst(Ty, AS, ArraySize, Name, AllocaInsertPt);
 }
 
 /// CreateDefaultAlignTempAlloca - This creates an alloca with the
@@ -132,7 +132,10 @@ Address CodeGenFunction::CreateDefaultAlignTempAlloca(llvm::Type *Ty,
 
 Address CodeGenFunction::CreateIRTemp(QualType Ty, const Twine &Name) {
   CharUnits Align = getContext().getTypeAlignInChars(Ty);
-  return CreateTempAlloca(ConvertType(Ty), Align, Name);
+  unsigned AS = CGM.getDataLayout().getAllocaAddrSpace();
+  if (getLangOpts().Cheerp)
+    AS = getContext().getCheerpTypeTargetAddressSpace(Ty, isAsmJSContext());
+  return CreateTempAlloca(ConvertType(Ty), Align, Name, nullptr, nullptr, AS);
 }
 
 Address CodeGenFunction::CreateMemTemp(QualType Ty, const Twine &Name,
@@ -143,8 +146,11 @@ Address CodeGenFunction::CreateMemTemp(QualType Ty, const Twine &Name,
 
 Address CodeGenFunction::CreateMemTemp(QualType Ty, CharUnits Align,
                                        const Twine &Name, Address *Alloca) {
+  unsigned AS = CGM.getDataLayout().getAllocaAddrSpace();
+  if (getLangOpts().Cheerp)
+    AS = getContext().getCheerpTypeTargetAddressSpace(Ty, isAsmJSContext());
   Address Result = CreateTempAlloca(ConvertTypeForMem(Ty), Align, Name,
-                                    /*ArraySize=*/nullptr, Alloca);
+                                    /*ArraySize=*/nullptr, Alloca, AS);
 
   if (Ty->isConstantMatrixType()) {
     auto *ArrayTy = cast<llvm::ArrayType>(Result.getElementType());
@@ -152,7 +158,7 @@ Address CodeGenFunction::CreateMemTemp(QualType Ty, CharUnits Align,
                                                 ArrayTy->getNumElements());
 
     Result = Address(
-        Builder.CreateBitCast(Result.getPointer(), VectorTy->getPointerTo()),
+        Builder.CreateBitCast(Result.getPointer(), VectorTy->getPointerTo(AS)),
         VectorTy, Result.getAlignment());
   }
   return Result;
@@ -160,7 +166,10 @@ Address CodeGenFunction::CreateMemTemp(QualType Ty, CharUnits Align,
 
 Address CodeGenFunction::CreateMemTempWithoutCast(QualType Ty, CharUnits Align,
                                                   const Twine &Name) {
-  return CreateTempAllocaWithoutCast(ConvertTypeForMem(Ty), Align, Name);
+  unsigned AS = CGM.getDataLayout().getAllocaAddrSpace();
+  if (getLangOpts().Cheerp)
+    AS = getContext().getCheerpTypeTargetAddressSpace(Ty, isAsmJSContext());
+  return CreateTempAllocaWithoutCast(ConvertTypeForMem(Ty), Align, Name, nullptr, AS);
 }
 
 Address CodeGenFunction::CreateMemTempWithoutCast(QualType Ty,

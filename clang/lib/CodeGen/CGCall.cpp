@@ -1720,7 +1720,9 @@ CodeGenTypes::GetFunctionType(const CGFunctionInfo &FI) {
     llvm::Type *Ty = ConvertType(Ret);
     if (Ty->isIntegerTy(64))
       Ty = ConvertTypeForMem(Ret);
-    unsigned AddressSpace = Context.getTargetAddressSpace(Ret);
+    unsigned AddressSpace = Context.getLangOpts().Cheerp?
+      FI.getReturnInfo().getIndirectAddrSpace() :
+      Context.getTargetAddressSpace(Ret);
     ArgTypes[IRFunctionArgs.getSRetArgNo()] =
         llvm::PointerType::get(Ty, AddressSpace);
   }
@@ -1756,9 +1758,10 @@ CodeGenTypes::GetFunctionType(const CGFunctionInfo &FI) {
     case ABIArgInfo::Indirect: {
       assert(NumIRArgs == 1);
       // indirect arguments are always on the stack, which is alloca addr space.
+      unsigned AS = ArgInfo.getIndirectAddrSpace();
+      AS = AS? AS : CGM.getDataLayout().getAllocaAddrSpace();
       llvm::Type *LTy = ConvertTypeForMem(it->type);
-      ArgTypes[FirstIRArg] = LTy->getPointerTo(
-          CGM.getDataLayout().getAllocaAddrSpace());
+      ArgTypes[FirstIRArg] = LTy->getPointerTo(AS);
       break;
     }
     case ABIArgInfo::IndirectAliased: {
@@ -5014,7 +5017,7 @@ RValue CodeGenFunction::EmitCall(const CGFunctionInfo &CallInfo,
 
         assert((FirstIRArg >= IRFuncTy->getNumParams() ||
                 IRFuncTy->getParamType(FirstIRArg)->getPointerAddressSpace() ==
-                    TD->getAllocaAddrSpace()) &&
+                    TD->getAllocaAddrSpace() || getContext().getLangOpts().Cheerp) &&
                "indirect argument must be in alloca address space");
 
         bool NeedCopy = false;
@@ -5033,6 +5036,7 @@ RValue CodeGenFunction::EmitCall(const CGFunctionInfo &CallInfo,
           }
           if (!getLangOpts().OpenCL) {
             if ((ArgInfo.getIndirectByVal() &&
+                !getLangOpts().Cheerp &&
                 (AS != LangAS::Default &&
                  AS != CGM.getASTAllocaAddressSpace()))) {
               NeedCopy = true;
@@ -5070,9 +5074,16 @@ RValue CodeGenFunction::EmitCall(const CGFunctionInfo &CallInfo,
           I->copyInto(*this, AI);
         } else {
           // Skip the extra memcpy call.
+          unsigned AS = CGM.getDataLayout().getAllocaAddrSpace(); 
+          if (getLangOpts().Cheerp) {
+            if (FirstIRArg < IRFuncTy->getNumParams()) {
+              AS = IRFuncTy->getParamType(FirstIRArg)->getPointerAddressSpace();
+            } else {
+              AS = V->getType()->getPointerAddressSpace();
+            }
+          }
           auto *T = llvm::PointerType::getWithSamePointeeType(
-              cast<llvm::PointerType>(V->getType()),
-              CGM.getDataLayout().getAllocaAddrSpace());
+              cast<llvm::PointerType>(V->getType()), AS);
 
           llvm::Value *Val = getTargetHooks().performAddrSpaceCast(
               *this, V, LangAS::Default, CGM.getASTAllocaAddressSpace(), T,

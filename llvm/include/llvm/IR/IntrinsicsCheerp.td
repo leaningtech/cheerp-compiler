@@ -16,7 +16,10 @@
 
 
 //===-------------------------- Cheerp Intrinsics --------------------------===//
-//
+
+// pointer to wasm address space
+def llvm_wasm_ptr_ty        : LLVMQualPointerType<llvm_i8_ty, 4>;
+
 // Casting helpers
 def int_cheerp_downcast  : Intrinsic<[llvm_anyptr_ty],
                              [llvm_anyptr_ty, llvm_i32_ty],
@@ -150,8 +153,9 @@ def int_cheerp_wasm_splat : Intrinsic<[llvm_anyvector_ty],
                             [IntrNoMem, IntrSpeculatable]>;
 
 // CheerpOS helpers
-def int_cheerp_locals_stack : Intrinsic<[llvm_ptr_ty],
-                              [llvm_ptr_ty],
+// NOTE: The locals stack is in linear memory
+def int_cheerp_locals_stack : Intrinsic<[llvm_wasm_ptr_ty],
+                              [llvm_wasm_ptr_ty],
                               [IntrNoMem]>;
 
 def int_cheerp_checked_load : Intrinsic<[llvm_any_ty],
