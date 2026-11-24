@@ -8497,6 +8497,9 @@ static void handleJsExportAttr(Sema &S, Decl *D, const ParsedAttr &Attr) {
 }
 
 static void handleAsmJSAttr(Sema &S, Decl *D, const ParsedAttr &Attr) {
+  if (S.Context.getTargetInfo().getTriple().isCheerpGenericJS())
+    S.Diag(Attr.getLoc(), diag::err_cheerp_wasm_on_genericjs_target)
+        << Attr.getAttrName();
   if (isa<CXXRecordDecl>(D)) {
     if (checkAttrMutualExclusion<JsExportAttr>(S, D, Attr))
       return;
