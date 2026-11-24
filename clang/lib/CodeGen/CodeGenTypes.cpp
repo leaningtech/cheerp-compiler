@@ -22,6 +22,7 @@
 #include "clang/AST/Expr.h"
 #include "clang/AST/RecordLayout.h"
 #include "clang/CodeGen/CGFunctionInfo.h"
+#include "llvm/Cheerp/Utility.h"
 #include "llvm/IR/DataLayout.h"
 #include "llvm/IR/DerivedTypes.h"
 #include "llvm/IR/Module.h"
@@ -577,10 +578,16 @@ llvm::Type *CodeGenTypes::ConvertType(QualType T) {
                                     /* UseNativeHalf = */ false);
       break;
 
-    case BuiltinType::NullPtr:
+    case BuiltinType::NullPtr: {
       // Model std::nullptr_t as i8*
-      ResultType = llvm::Type::getInt8PtrTy(getLLVMContext());
+      unsigned AS = 0;
+      // CHEERP: NOTE: std::nullptr_t has one type for both sections, and a
+      // null pointer converts to any address space
+      if (Context.getLangOpts().Cheerp)
+        AS = cheerp::getCheerpDefaultDataAS(Context.getTargetInfo().getTriple());
+      ResultType = llvm::Type::getInt8PtrTy(getLLVMContext(), AS);
       break;
+    }
 
     case BuiltinType::UInt128:
     case BuiltinType::Int128:

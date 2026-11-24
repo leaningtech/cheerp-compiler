@@ -55,6 +55,7 @@
 #include "llvm/ADT/StringSwitch.h"
 #include "llvm/ADT/Triple.h"
 #include "llvm/Analysis/TargetLibraryInfo.h"
+#include "llvm/Cheerp/Utility.h"
 #include "llvm/Frontend/OpenMP/OMPIRBuilder.h"
 #include "llvm/IR/CallingConv.h"
 #include "llvm/IR/DataLayout.h"
@@ -141,8 +142,12 @@ CodeGenModule::CodeGenModule(ASTContext &C,
   IntTy = llvm::IntegerType::get(LLVMContext, C.getTargetInfo().getIntWidth());
   IntPtrTy = llvm::IntegerType::get(LLVMContext,
     C.getTargetInfo().getMaxPointerWidth());
-  Int8PtrTy = Int8Ty->getPointerTo(0);
-  Int8PtrPtrTy = Int8PtrTy->getPointerTo(0);
+  DefaultAS = 0;
+  if (getLangOpts().Cheerp) {
+    DefaultAS = cheerp::getCheerpDefaultDataAS(getTriple());
+  }
+  Int8PtrTy = Int8Ty->getPointerTo(DefaultAS);
+  Int8PtrPtrTy = Int8PtrTy->getPointerTo(DefaultAS);
   const llvm::DataLayout &DL = M.getDataLayout();
   AllocaInt8PtrTy = Int8Ty->getPointerTo(DL.getAllocaAddrSpace());
   GlobalsInt8PtrTy = Int8Ty->getPointerTo(DL.getDefaultGlobalsAddressSpace());
@@ -150,6 +155,11 @@ CodeGenModule::CodeGenModule(ASTContext &C,
       C.getTargetAddressSpace(GetGlobalConstantAddressSpace()));
   ASTAllocaAddressSpace = getTargetCodeGenInfo().getASTAllocaAddressSpace();
   AS0VoidPtrTy = Int8Ty->getPointerTo(0);
+
+  WasmVoidPtrTy = Int8Ty->getPointerTo(unsigned(cheerp::CheerpAS::Wasm));
+  GenericJSVoidPtrTy = Int8Ty->getPointerTo(unsigned(cheerp::CheerpAS::GenericJS));
+  ClientVoidPtrTy = Int8Ty->getPointerTo(unsigned(cheerp::CheerpAS::Client));
+  FnVoidPtrTy = Int8Ty->getPointerTo(cheerp::getCheerpFunctionAS(DefaultAS));
 
   // Build C++20 Module initializers.
   // TODO: Add Microsoft here once we know the mangling required for the

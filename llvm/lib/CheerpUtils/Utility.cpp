@@ -1550,4 +1550,29 @@ bool InstElemIterator::isTwoElems(const llvm::Instruction* I, llvm::Type* Ty, in
 	return (kind == SPLIT_REGULAR && !hasConstantOffset);
 }
 
+GlobalVariable* getOrCreateSretSlot(Module& m)
+{
+	unsigned AS = getCheerpDefaultDataAS(Triple(m.getTargetTriple()));
+	Type* Int32Ty = IntegerType::get(m.getContext(), 32);
+	return cast<GlobalVariable>(m.getOrInsertGlobal("cheerpSretSlot", Int32Ty, [&] {
+		auto* ret = new GlobalVariable(m, Int32Ty, false, GlobalVariable::ExternalLinkage,
+			nullptr, "cheerpSretSlot", nullptr, GlobalVariable::ThreadLocalMode::NotThreadLocal, unsigned(AS));
+		ret->setInitializer(ConstantInt::get(Int32Ty, 0));
+		return ret;
+	}));
+}
+
+llvm::Function* getOrCreateFunction(llvm::Module& m, llvm::FunctionType* Ty,
+	llvm::StringRef Name, CheerpAS AS) {
+	if (Function* F = m.getFunction(Name)) {
+		assert(F->getAddressSpace() == unsigned(AS));
+		return F;
+	}
+
+	Function* New = Function::Create(Ty, GlobalValue::ExternalLinkage, unsigned(AS), Name, &m);
+	if (AS == CheerpAS::Wasm)
+		New->setSection("asmjs");
+	return New;
+}
+
 }
