@@ -12906,7 +12906,8 @@ Value *CodeGenFunction::EmitCheerpBuiltinExpr(unsigned BuiltinID,
     // in Wasm, we pass the original deallocation function as argument 0
     // For free, we always pass this argument unless the element type is a genericjs struct,
     // because the pointer may have come from Wasm originally
-    if (asmjs || (elementType && elementType->isStructTy() && !cast<llvm::StructType>(elementType)->hasAsmJS())) {
+    bool isGenericJSStruct = elementType && elementType->isStructTy() && !cast<llvm::StructType>(elementType)->hasAsmJS();
+    if (asmjs || !isGenericJSStruct) {
       Free = cast<llvm::Constant>(CGM.getModule().getOrInsertFunction("free", VoidTy, Int8PtrTy).getCallee());
     }
     llvm::CallBase* CB = cheerp::createCheerpDeallocate(Builder, Free, elementType, Ops[0]);
