@@ -2604,7 +2604,7 @@ static LValue EmitGlobalVarDeclLValue(CodeGenFunction &CGF,
   if (VD->getTLSKind() != VarDecl::TLS_None)
     V = CGF.Builder.CreateThreadLocalAddress(V);
 
-  llvm::Type *RealVarTy = CGF.getTypes().ConvertTypeForMem(VD->getType());
+  llvm::Type *RealVarTy = CGF.getTypes().ConvertTypeForMemInSection(VD->getType(), VD->hasAttr<AsmJSAttr>());
   V = EmitBitCastOfLValueToProperType(CGF, V, RealVarTy);
   CharUnits Alignment = CGF.getContext().getDeclAlign(VD);
   Address Addr(V, RealVarTy, Alignment);
@@ -3025,10 +3025,6 @@ LValue CodeGenFunction::EmitUnaryOpLValue(const UnaryOperator *E) {
 LValue CodeGenFunction::EmitStringLiteralLValue(const StringLiteral *E) {
   auto S = CGM.GetAddrOfConstantStringFromLiteral(E);
 
-  // CHEERP: if the parent function is in the asmjs section, so is the string
-  // literal
-  if (isAsmJSContext())
-    cast<llvm::GlobalVariable>(S.getPointer())->setSection("asmjs");
   return MakeAddrLValue(S,
                         E->getType(), AlignmentSource::Decl);
 }
@@ -3063,11 +3059,6 @@ LValue CodeGenFunction::EmitPredefinedLValue(const PredefinedExpr *E) {
     }
   }
   auto C = CGM.GetAddrOfConstantStringFromLiteral(SL, GVName);
-  // CHEERP: if the parent function is in the asmjs section, so is the string
-  // literal
-  assert(CurFn);
-  if (isAsmJSContext())
-    cast<llvm::GlobalVariable>(C.getPointer())->setSection("asmjs");
   return MakeAddrLValue(C, E->getType(), AlignmentSource::Decl);
 }
 

@@ -2292,10 +2292,6 @@ ConstantLValueEmitter::VisitCompoundLiteralExpr(const CompoundLiteralExpr *E) {
 ConstantLValue
 ConstantLValueEmitter::VisitStringLiteral(const StringLiteral *E) {
   ConstantAddress V =  CGM.GetAddrOfConstantStringFromLiteral(E);
-  if (CGM.getTarget().isByteAddressable())
-    return V;
-  llvm::GlobalVariable* GV = llvm::cast<llvm::GlobalVariable>(V.getPointer());
-  applyAsmJSAttributeFromContext(CGM, Emitter.CGF, E, GV);
   return V;
 }
 
