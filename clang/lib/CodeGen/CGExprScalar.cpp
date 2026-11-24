@@ -28,6 +28,7 @@
 #include "clang/Basic/CodeGenOptions.h"
 #include "clang/Basic/TargetInfo.h"
 #include "llvm/ADT/APFixedPoint.h"
+#include "llvm/Cheerp/AddressSpaces.h"
 #include "llvm/ADT/Optional.h"
 #include "llvm/IR/CFG.h"
 #include "llvm/IR/Constants.h"
@@ -401,6 +402,37 @@ public:
 
   Value *EmitElementTypeWrapper(Value *V, QualType Ty);
   void EmitElementTypeIntrinsic(Value *V, QualType Ty);
+
+  /// CHEERP: Whether two pointers that meet in one expression are in different
+  /// address spaces, so that each has to be converted to the type that the
+  /// expression gives it in this function. A null pointer takes the type of
+  /// the other one instead.
+  bool needsCommonAddrSpace(Value *&LHS, Value *&RHS) {
+    if (!CGF.getLangOpts().Cheerp || !LHS->getType()->isPointerTy() ||
+        !RHS->getType()->isPointerTy() ||
+        LHS->getType()->getPointerAddressSpace() ==
+            RHS->getType()->getPointerAddressSpace())
+      return false;
+    if (isa<llvm::ConstantPointerNull>(RHS)) {
+      RHS = llvm::ConstantPointerNull::get(
+          cast<llvm::PointerType>(LHS->getType()));
+      return false;
+    }
+    if (isa<llvm::ConstantPointerNull>(LHS)) {
+      LHS = llvm::ConstantPointerNull::get(
+          cast<llvm::PointerType>(RHS->getType()));
+      return false;
+    }
+    return true;
+  }
+
+  /// CHEERP: Whether CE is a cast written by the user whose operand is a
+  /// pointer to void or char.
+  static bool isExplicitCastOfBytes(const CastExpr *CE) {
+    QualType Pointee = CE->getSubExpr()->getType()->getPointeeType();
+    return isa<ExplicitCastExpr>(CE) && !Pointee.isNull() &&
+           (Pointee->isVoidType() || Pointee->isCharType());
+  }
 
   //===--------------------------------------------------------------------===//
   //                            Visitor Methods
@@ -1621,7 +1653,8 @@ void ScalarExprEmitter::EmitBinOpCheck(
 }
 
 Value *ScalarExprEmitter::EmitElementTypeWrapper(Value *V, QualType Ty) {
-  llvm::Type *LLVMTy = ConvertType(Ty);
+  // NOTE: the value may be in another address space than Ty has here
+  llvm::Type *LLVMTy = V->getType();
   llvm::Type *LLVMPointeeTy = Ty->isNullPtrType() ? Builder.getInt8Ty() : CGF.ConvertTypeForMem(Ty->getPointeeType());
   llvm::Function *F = CGF.CGM.getIntrinsic(llvm::Intrinsic::cheerp_typed_ptrcast, {LLVMTy, LLVMTy});
   llvm::CallBase *Call = Builder.CreateCall(F, {V}, V->hasName() ? V->getName() + ".typed" : "");
@@ -1630,7 +1663,8 @@ Value *ScalarExprEmitter::EmitElementTypeWrapper(Value *V, QualType Ty) {
 }
 
 void ScalarExprEmitter::EmitElementTypeIntrinsic(Value *V, QualType Ty) {
-  llvm::Type *LLVMTy = ConvertType(Ty);
+  // NOTE: the value may be in another address space than Ty has here
+  llvm::Type *LLVMTy = V->getType();
   llvm::Type *LLVMPointeeTy = Ty->isNullPtrType()
                                   ? Builder.getInt8Ty()
                                   : CGF.ConvertTypeForMem(Ty->getPointeeType());
@@ -2075,8 +2109,9 @@ Value *ScalarExprEmitter::VisitCastExpr(CastExpr *CE) {
     {
 	
       llvm::Function* intrinsic = CGF.CGM.GetUserCastIntrinsic(CE,
-		      CGF.getContext().getPointerType(E->getType()),
-		      CGF.getContext().getPointerType(DestTy));
+        CGF.getContext().getPointerType(E->getType()),
+        CGF.getContext().getPointerType(DestTy),
+        Addr.getPointer()->getType());
       llvm::CallBase* CB = Builder.CreateCall(intrinsic, Addr.getPointer());
       CB->addParamAttr(0, llvm::Attribute::get(CB->getContext(), llvm::Attribute::ElementType, Addr.getElementType()));
       Addr = Address(CB, CGF.ConvertTypeForMem(DestTy), Addr.getAlignment());
@@ -2101,7 +2136,8 @@ Value *ScalarExprEmitter::VisitCastExpr(CastExpr *CE) {
     Value *Src = Visit(const_cast<Expr*>(E));
     llvm::Type *SrcTy = Src->getType();
     llvm::Type *DstTy = ConvertType(DestTy);
-    if (SrcTy->isPtrOrPtrVectorTy() && DstTy->isPtrOrPtrVectorTy() &&
+    if (!CGF.getContext().getLangOpts().Cheerp &&
+        SrcTy->isPtrOrPtrVectorTy() && DstTy->isPtrOrPtrVectorTy() &&
         SrcTy->getPointerAddressSpace() != DstTy->getPointerAddressSpace()) {
       llvm_unreachable("wrong cast for pointers in different address spaces"
                        "(must be an address space cast)!");
@@ -2236,12 +2272,32 @@ Value *ScalarExprEmitter::VisitCastExpr(CastExpr *CE) {
     }
     else
     {
-      llvm::Function* intrinsic = CGF.CGM.GetUserCastIntrinsic(CE, E->getType(), DestTy);
+      // NOTE: a cast keeps the address space of the value being cast
+      if (DstTy->isPointerTy() && SrcTy->isPointerTy())
+        DstTy = llvm::PointerType::getWithSamePointeeType(
+            cast<llvm::PointerType>(DstTy), SrcTy->getPointerAddressSpace());
+      llvm::Function* intrinsic = CGF.CGM.GetUserCastIntrinsic(CE, E->getType(), DestTy, Src->getType(), DstTy);
       llvm::CallBase* CB = Builder.CreateCall(intrinsic, Src);
       llvm::Type* SrcPointeeTy = ConvertType(E->getType()->getPointeeType());
       CB->addParamAttr(0, llvm::Attribute::get(CB->getContext(), llvm::Attribute::ElementType, SrcPointeeTy));
+      // NOTE: the address of wasm data that was carried through genericjs code
+      // as a void or char pointer is only given back by a cast that the user
+      // writes. No other conversion goes from JS memory to linear memory
+      llvm::Type *WrittenTy = ConvertType(DestTy);
+      if (isExplicitCastOfBytes(CE) && WrittenTy->isPointerTy() &&
+          DstTy->isPointerTy() &&
+          WrittenTy->getPointerAddressSpace() ==
+              unsigned(cheerp::CheerpAS::Wasm) &&
+          DstTy->getPointerAddressSpace() != WrittenTy->getPointerAddressSpace())
+        return CGF.EmitCheerpAddrSpaceConversion(
+            CB, WrittenTy, DestTy, CE->getExprLoc(),
+            /*ExplicitCastOfBytes=*/true);
       return CB;
     }
+    // CHEERP: NOTE: a cast keeps the address space of the value being cast
+    if (CGF.getLangOpts().Cheerp && DstTy->isPointerTy() && SrcTy->isPointerTy())
+      DstTy = llvm::PointerType::getWithSamePointeeType(
+          cast<llvm::PointerType>(DstTy), SrcTy->getPointerAddressSpace());
     return Builder.CreateBitCast(Src, DstTy);
   }
   case CK_AddressSpaceConversion: {
@@ -2265,6 +2321,11 @@ Value *ScalarExprEmitter::VisitCastExpr(CastExpr *CE) {
       // On Cheerp in generic code we can't allow any function pointer to become any other pointer
       CGF.CGM.getDiags().Report(CE->getBeginLoc(), diag::err_cheerp_bad_function_to_non_function_cast);
     }
+
+    if (CGF.getLangOpts().Cheerp)
+      return CGF.EmitCheerpAddrSpaceConversion(Visit(E), ConvertType(DestTy),
+                                               DestTy, CE->getExprLoc(),
+                                               isExplicitCastOfBytes(CE));
 
     // Since target may map different address spaces in AST to the same address
     // space, an address space conversion may end up as a bitcast.
@@ -2784,7 +2845,7 @@ ScalarExprEmitter::EmitScalarPrePostIncDec(const UnaryOperator *E, LValue LV,
     // For everything else, we can just do a simple increment.
     } else {
       llvm::Value *amt = Builder.getInt32(amount);
-      llvm::Type *elemTy = CGF.ConvertTypeForMem(type);
+      llvm::Type *elemTy = CGF.ConvertTypeForMemAt(type, value);
       if (CGF.getLangOpts().isSignedOverflowDefined())
         value = Builder.CreateGEP(elemTy, value, amt, "incdec.ptr");
       else
@@ -3808,7 +3869,7 @@ static Value *emitPointerArithmetic(CodeGenFunction &CGF,
     return CGF.Builder.CreateBitCast(result, pointer->getType());
   }
 
-  llvm::Type *elemTy = CGF.ConvertTypeForMem(elementType);
+  llvm::Type *elemTy = CGF.ConvertTypeForMemAt(elementType, pointer);
   if (CGF.getLangOpts().isSignedOverflowDefined())
     return CGF.Builder.CreateGEP(elemTy, pointer, index, "add.ptr");
 
@@ -4110,6 +4171,14 @@ Value *ScalarExprEmitter::EmitSub(const BinOpInfo &op) {
 
   Value *LHSVal = op.LHS;
   Value *RHSVal = op.RHS;
+  if (needsCommonAddrSpace(LHSVal, RHSVal)) {
+    const BinaryOperator *BO = cast<BinaryOperator>(op.E);
+    QualType LTy = BO->getLHS()->getType(), RTy = BO->getRHS()->getType();
+    LHSVal = CGF.EmitCheerpAddrSpaceConversion(LHSVal, ConvertType(LTy), LTy,
+                                               BO->getExprLoc());
+    RHSVal = CGF.EmitCheerpAddrSpaceConversion(RHSVal, ConvertType(RTy), RTy,
+                                               BO->getExprLoc());
+  }
 
   bool asmjs = CGF.isAsmJSContext();
 
@@ -4366,6 +4435,13 @@ Value *ScalarExprEmitter::EmitCompare(const BinaryOperator *E,
     BinOpInfo BOInfo = EmitBinOps(E);
     Value *LHS = BOInfo.LHS;
     Value *RHS = BOInfo.RHS;
+    if (needsCommonAddrSpace(LHS, RHS)) {
+      QualType LTy = E->getLHS()->getType(), RTy = E->getRHS()->getType();
+      LHS = CGF.EmitCheerpAddrSpaceConversion(LHS, ConvertType(LTy), LTy,
+                                              E->getExprLoc());
+      RHS = CGF.EmitCheerpAddrSpaceConversion(RHS, ConvertType(RTy), RTy,
+                                              E->getExprLoc());
+    }
 
     // If AltiVec, the comparison results in a numeric type, so we use
     // intrinsics comparing vectors and giving 0 or 1 as a result
@@ -4961,6 +5037,11 @@ VisitAbstractConditionalOperator(const AbstractConditionalOperator *E) {
       assert(!RHS && "LHS and RHS types must match");
       return nullptr;
     }
+    if (needsCommonAddrSpace(LHS, RHS)) {
+      llvm::Type *Ty = ConvertType(E->getType());
+      LHS = CGF.EmitCheerpAddrSpaceConversion(LHS, Ty, E->getType(), lhsExpr->getExprLoc());
+      RHS = CGF.EmitCheerpAddrSpaceConversion(RHS, Ty, E->getType(), rhsExpr->getExprLoc());
+    }
     return Builder.CreateSelect(CondV, LHS, RHS, "cond");
   }
 
@@ -4994,6 +5075,16 @@ VisitAbstractConditionalOperator(const AbstractConditionalOperator *E) {
     return RHS;
   if (!RHS)
     return LHS;
+
+  // CHEERP: NOTE: each arm is converted at the end of its own block
+  if (needsCommonAddrSpace(LHS, RHS)) {
+    llvm::Type *Ty = ConvertType(E->getType());
+    CGBuilderTy::InsertPointGuard Guard(Builder);
+    Builder.SetInsertPoint(LHSBlock->getTerminator());
+    LHS = CGF.EmitCheerpAddrSpaceConversion(LHS, Ty, E->getType(), lhsExpr->getExprLoc());
+    Builder.SetInsertPoint(RHSBlock->getTerminator());
+    RHS = CGF.EmitCheerpAddrSpaceConversion(RHS, Ty, E->getType(), rhsExpr->getExprLoc());
+  }
 
   // Create a PHI node for the real part.
   llvm::PHINode *PN = Builder.CreatePHI(LHS->getType(), 2, "cond");

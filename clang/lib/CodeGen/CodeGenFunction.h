@@ -1598,6 +1598,10 @@ private:
   /// The last regular (non-return) debug location (breakpoint) in the function.
   SourceLocation LastStopPoint;
 
+  /// CHEERP: Where the statement being emitted begins, for the diagnostics of
+  /// code that has no location of its own, like a store.
+  SourceLocation CheerpCurStmtLoc;
+
 public:
   /// Source location information about the default argument or member
   /// initializer expression we're evaluating, if any.
@@ -2429,6 +2433,10 @@ public:
   llvm::BasicBlock *getTerminateHandler();
 
   llvm::Type *ConvertTypeForMem(QualType T);
+  /// CHEERP: The type that an object of type T has in the memory that Ptr
+  /// points to. Memory holds the pointers of its own section, whichever
+  /// function accesses it.
+  llvm::Type *ConvertTypeForMemAt(QualType T, llvm::Value *Ptr);
   llvm::Type *ConvertType(QualType T);
   llvm::Type *ConvertType(const TypeDecl *T) {
     return ConvertType(getContext().getTypeDeclType(T));
@@ -2528,7 +2536,7 @@ public:
 
   LValue MakeAddrLValue(llvm::Value *V, QualType T, CharUnits Alignment,
                         AlignmentSource Source = AlignmentSource::Type) {
-    Address Addr(V, ConvertTypeForMem(T), Alignment);
+    Address Addr(V, ConvertTypeForMemAt(T, V), Alignment);
     return LValue::MakeAddr(Addr, T, getContext(), LValueBaseInfo(Source),
                             CGM.getTBAAAccessInfo(T));
   }
@@ -2636,6 +2644,29 @@ public:
   /// CreateMemTemp - Create a temporary memory object of the given type, with
   /// appropriate alignmen without casting it to the default address space.
   Address CreateMemTempWithoutCast(QualType T, const Twine &Name = "tmp");
+
+  /// CHEERP: Converts the pointer V to DestTy, which may be in another address
+  /// space. This is the only place where a pointer changes address space. A
+  /// conversion that does not exist is diagnosed at Loc, or at the statement
+  /// or declaration being emitted if Loc is not valid.
+  /// DestElemTy is the type that DestTy points to. It comes from the C++ type,
+  /// not from the LLVM pointer type, so that it is known with opaque pointers.
+  /// ExplicitCastOfBytes is set for a cast written by the user whose operand
+  /// is a pointer to void or char: the one way to get back the address of
+  /// wasm data that was carried through genericjs code.
+  llvm::Value *EmitCheerpAddrSpaceConversion(llvm::Value *V, llvm::Type *DestTy,
+                                             llvm::Type *DestElemTy,
+                                             SourceLocation Loc,
+                                             bool ExplicitCastOfBytes = false);
+  /// DestPtrTy is the C++ pointer or reference type that DestTy converts.
+  llvm::Value *EmitCheerpAddrSpaceConversion(llvm::Value *V, llvm::Type *DestTy,
+                                             QualType DestPtrTy,
+                                             SourceLocation Loc,
+                                             bool ExplicitCastOfBytes = false);
+  /// CHEERP: Converts a pointer that is about to be stored in ReturnValue to
+  /// the address space of the return type RetTy.
+  llvm::Value *EmitCheerpReturnValueConversion(llvm::Value *V, QualType RetTy,
+                                               SourceLocation Loc);
   Address CreateMemTempWithoutCast(QualType T, CharUnits Align,
                                    const Twine &Name = "tmp");
 

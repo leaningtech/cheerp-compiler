@@ -1500,7 +1500,9 @@ void ItaniumCXXABI::emitThrow(CodeGenFunction &CGF, const CXXThrowExpr *E) {
 
   TypeInfo = CGF.Builder.CreateBitCast(TypeInfo, CGM.Int8PtrTy);
 
-  llvm::Value* ExPtr = CGF.Builder.CreateBitCast(ExceptionPtr, CGM.Int8PtrTy);
+  llvm::Value* ExPtr = CGM.getLangOpts().Cheerp
+      ? CGF.EmitCheerpAddrSpaceConversion(ExceptionPtr, CGM.getVoidPtrTy(asmjs), CGM.Int8Ty, E->getExprLoc())
+      : CGF.Builder.CreateBitCast(ExceptionPtr, CGM.getVoidPtrTy(asmjs));
   llvm::Value *args[] = { ExPtr, TypeInfo, Dtor };
   CGF.EmitNoreturnRuntimeCallOrInvoke(getThrowFn(CGM, asmjs), args);
 }

@@ -5493,6 +5493,11 @@ RValue CodeGenFunction::EmitBuiltinExpr(const GlobalDecl GD, unsigned BuiltinID,
       // If the intrinsic arg type is different from the builtin arg type
       // we need to do a bit cast.
       llvm::Type *PTy = FTy->getParamType(i);
+      if (getLangOpts().Cheerp && PTy->isPointerTy() &&
+          ArgValue->getType()->isPointerTy())
+        ArgValue = EmitCheerpAddrSpaceConversion(ArgValue, PTy,
+                                                 E->getArg(i)->getType(),
+                                                 E->getArg(i)->getExprLoc());
       if (PTy != ArgValue->getType()) {
         // XXX - vector of pointers?
         if (auto *PtrTy = dyn_cast<llvm::PointerType>(PTy)) {

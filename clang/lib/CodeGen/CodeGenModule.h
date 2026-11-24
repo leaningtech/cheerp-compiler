@@ -981,7 +981,10 @@ public:
   unsigned ComputeVirtualBaseIdOffset(const CXXRecordDecl *Derived,
                                const CXXRecordDecl *VBase);
 
-  llvm::Function* GetUserCastIntrinsic(const CastExpr* CE, QualType SrcTy, QualType DestTy);
+  /// llvmDestTy, if given, is the LLVM type of the result instead of the one
+  /// that DestTy converts to.
+  llvm::Function* GetUserCastIntrinsic(const CastExpr* CE, QualType SrcTy, QualType DestTy, llvm::Type* llvmSrcTy,
+                                       llvm::Type* llvmDestTy = nullptr);
 
   llvm::FoldingSet<BlockByrefHelpers> ByrefHelpersCache;
 

@@ -11910,6 +11910,13 @@ def err_cheerp_client_with_explicit_asmjs : Error<
   "Cheerp: Namespace client has to be genericjs, so cannot be tagged with attribute %0">;
 def err_cheerp_client_with_implicit_asmjs : Error<
   "Cheerp: Namespace client has to be genericjs, so cannot be implicitly tagged with attribute %0">;
+def err_cheerp_addrspace_conversion : Error<
+  "Cheerp: Cannot convert a pointer from %0 memory to %1 memory%select{|: only "
+  "a pointer to a scalar that is not itself a pointer can be used from "
+  "genericjs as a JavaScript pointer}2">;
+def err_cheerp_function_addrspace_conversion : Error<
+  "Cheerp: Cannot convert a pointer to a '%0' function to a pointer to a '%1' "
+  "function">;
 def err_cheerp_wasm_on_genericjs_target : Error<
   "Cheerp: %0 is not supported on the genericjs target, which has no linear memory">;
 def err_cheerp_client_decl_with_tagged_asmjs : Error<
