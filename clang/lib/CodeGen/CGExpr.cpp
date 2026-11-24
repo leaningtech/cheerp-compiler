@@ -795,7 +795,10 @@ void CodeGenFunction::EmitTypeCheck(TypeCheckKind TCK, SourceLocation Loc,
   // isn't correct, the object-size check isn't supported by LLVM, and we can't
   // communicate the addresses to the runtime handler for the vptr check.
   if (Ptr->getType()->getPointerAddressSpace())
+  {
+    if (!getLangOpts().Cheerp || Ptr->getType()->getPointerAddressSpace() != unsigned(cheerp::CheerpAS::Wasm))
     return;
+  }
 
   // Don't check pointers to volatile data. The behavior here is implementation-
   // defined.
