@@ -574,9 +574,11 @@ jobs:
               ../llvm/ \
               -GNinja \
               -DLLVM_TABLEGEN=../build-tblgen/bin/llvm-tblgen \
-              -DCLANG_TABLEGEN=../build-tblgen/bin/clang-tblgen
+              -DCLANG_TABLEGEN=../build-tblgen/bin/clang-tblgen \
+              -DCMAKE_STRIP="$(ls /osxcross/target/bin/x86_64-apple-darwin*-strip | head -n1)"
             ninja -j6 distribution
-            DESTDIR=~/project ninja install-distribution
+            # Stripping the symbol tables keeps the package within the template DMG
+            DESTDIR=~/project ninja install-distribution-stripped
       - run:
           name: Create macos package
           working_directory: ~/project/cheerp-compiler/build
