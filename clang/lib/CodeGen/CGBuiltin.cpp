@@ -12495,9 +12495,12 @@ Value *CodeGenFunction::EmitCheerpBuiltinExpr(unsigned BuiltinID,
                                               const CallExpr *E) {
   bool asmjs = isAsmJSContext();
   //Emit the operands
+  // NOTE: realloc and free emit their pointer argument themselves, from the
+  // expression under its implicit casts, to recover the pointee type.
+  bool emitsPointerArg = BuiltinID == Builtin::BIrealloc || BuiltinID == Builtin::BIfree;
   SmallVector<Value*, 4> Ops;
   for (unsigned i = 0, e = E->getNumArgs(); i != e; i++) {
-    Ops.push_back(EmitScalarExpr(E->getArg(i)));
+    Ops.push_back(i == 0 && emitsPointerArg ? nullptr : EmitScalarExpr(E->getArg(i)));
   }
 
   if (BuiltinID == Cheerp::BI__builtin_cheerp_pointer_base) {
@@ -12884,19 +12887,21 @@ Value *CodeGenFunction::EmitCheerpBuiltinExpr(unsigned BuiltinID,
     }
   }
   else if (BuiltinID == Builtin::BIfree) {
-    const CastExpr* argCE=dyn_cast<CastExpr>(E->getArg(0));
+    const Expr* mem = E->getArg(0);
+    const CastExpr* argCE=dyn_cast<CastExpr>(mem);
     if (argCE && argCE->getCastKind() == CK_AddressSpaceConversion) {
-      Ops[0]=EmitScalarExpr(argCE->getSubExpr());
-      argCE = dyn_cast<CastExpr>(argCE->getSubExpr());
+      mem = argCE->getSubExpr();
+      argCE = dyn_cast<CastExpr>(mem);
     }
     llvm::Type* elementType = nullptr;
     if (argCE) {
       QualType ptrTy = argCE->getSubExpr()->getType();
       if (ptrTy->isPointerType() && !ptrTy->isVoidPointerType()) {
         elementType = ConvertTypeForMem(ptrTy->getPointeeType());
-        Ops[0]=EmitScalarExpr(argCE->getSubExpr());
+        mem = argCE->getSubExpr();
       }
     }
+    Ops[0]=EmitScalarExpr(mem);
     llvm::Constant* Free = nullptr;
     // in Wasm, we pass the original deallocation function as argument 0
     // For free, we always pass this argument unless the element type is a genericjs struct,
