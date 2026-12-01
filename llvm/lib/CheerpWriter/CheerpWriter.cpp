@@ -4738,6 +4738,20 @@ void CheerpWriter::compileLoadElem(const LoadInst& li, Type* Ty, StructType* STy
 				compileElem(ptrOp, Ty, STy, COMPLETE_OBJECT, ptrKind, loadKind, true, structElemIdx);
 			stream << "]";
 		}
+		else if (valKind == REGULAR && loadKind == SPLIT_REGULAR)
+		{
+			assert(!isOffset);
+			stream << "{d:";
+			compileElem(ptrOp, Ty, STy, SPLIT_REGULAR, ptrKind, loadKind, false, structElemIdx);
+			stream << ",o:";
+			compileElem(ptrOp, Ty, STy, SPLIT_REGULAR, ptrKind, loadKind, true, structElemIdx);
+			stream << '}';
+		}
+		else if (valKind == RAW && (loadKind == REGULAR || loadKind == SPLIT_REGULAR))
+		{
+			assert(!isOffset);
+			compileElem(ptrOp, Ty, STy, RAW, ptrKind, loadKind, true, structElemIdx);
+		}
 		else
 			compileElem(ptrOp, Ty, STy, valKind, ptrKind, loadKind, isOffset, structElemIdx);
 	}
