@@ -4731,7 +4731,10 @@ void CheerpWriter::compileLoadElem(const LoadInst& li, Type* Ty, StructType* STy
 			assert(!isOffset);
 			compileElem(ptrOp, Ty, STy, COMPLETE_OBJECT, ptrKind, loadKind, false, structElemIdx);
 			stream << "[";
-			compileElem(ptrOp, Ty, STy, COMPLETE_OBJECT, ptrKind, loadKind, true, structElemIdx);
+			if (const ConstantInt* CI = PA.getConstantOffsetForLoad(&li))
+				compileConstantInt(CI);
+			else
+				compileElem(ptrOp, Ty, STy, COMPLETE_OBJECT, ptrKind, loadKind, true, structElemIdx);
 			stream << "]";
 		}
 		else
