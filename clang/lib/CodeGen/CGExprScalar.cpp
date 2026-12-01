@@ -377,6 +377,12 @@ public:
   Value *EmitPointerToBoolConversion(Value *V, QualType QT) {
     Value *Zero = CGF.CGM.getNullPointer(cast<llvm::PointerType>(V->getType()), QT);
 
+    bool asmjs = CGF.CurFn && CGF.CurFn->getSection() == StringRef("asmjs");
+
+    if (CGF.getLangOpts().Cheerp && !asmjs) {
+      EmitElementTypeIntrinsic(V, QT);
+    }
+
     return Builder.CreateICmpNE(V, Zero, "tobool");
   }
 
