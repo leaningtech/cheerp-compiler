@@ -6297,7 +6297,7 @@ void CheerpWriter::compileCheckMemberExists(const Value* p, bool needsOffset)
 	stream << "checkMemberExists(";
 	compileCompleteObject(gep_inst->getOperand(0), indices.front());
 
-	compileAccessToElement(basePointedType, makeArrayRef(std::next(indices.begin()), std::prev(indices.end())), false);
+	compileAccessToElement(basePointedType, makeArrayRef(std::next(indices.begin()), std::prev(indices.end())), true);
 	stream << ", ";
 	const Value* lastOperand = gep_inst->getOperand(gep_inst->getNumOperands() - 1);
 
