@@ -6045,9 +6045,12 @@ void CheerpWriter::compileGlobal(const GlobalVariable& G)
 			else
 				compileConstant(C, &G, C->getType(), 0, LOWEST);
 			stream << ']';
-			stream << ';' << NewLine;
-			stream << "var " << getName(&G, 1);
-			stream << "=0";
+			if (!PA.getConstantOffsetForPointer(&G))
+			{
+				stream << ';' << NewLine;
+				stream << "var " << getName(&G, 1);
+				stream << "=0";
+			}
 		}
 		else
 		{
