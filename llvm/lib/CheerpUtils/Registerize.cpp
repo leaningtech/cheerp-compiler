@@ -130,6 +130,8 @@ void Registerize::assignRegistersToInstructions(Function& F, cheerp::PointerAnal
 	assignInstructionsIds(instIdMap, F, allocaSet, &PA);
 	// First, build live ranges for all instructions
 	LiveRangesTy liveRanges=computeLiveRanges(F, instIdMap, PA);
+	// CheerpOS: Find which values need to be stored in the locals stack
+	computeLiveAcrossCalls(F, instIdMap, liveRanges, PA);
 	// Assign each instruction to a virtual register
 	uint32_t registersCount = assignToRegisters(F, instIdMap, liveRanges, PA);
 	NumRegisters += registersCount;
@@ -229,6 +231,17 @@ Registerize::LiveRangesTy Registerize::computeLiveRanges(Function& F, const Inst
 		assert(iter.second.range.invariantsHold());
 
 	return liveRanges;
+}
+
+void Registerize::computeLiveAcrossCalls(const Function& F, const InstIdMapTy& instIdMap, const LiveRangesTy& liveRanges, const PointerAnalyzer& PA)
+{
+	// The locals stack only exists for CheerpOS, and only in functions with calls
+	if(!getLocalsStack(F))
+		return;
+	for(const Argument& A: F.args())
+		liveAcrossCalls.insert(&A);
+	for(const auto& it: liveRanges)
+		liveAcrossCalls.insert(it.first.instruction);
 }
 
 void Registerize::doUpAndMark(BlocksState& blocksState, BasicBlock* BB, Instruction* I)

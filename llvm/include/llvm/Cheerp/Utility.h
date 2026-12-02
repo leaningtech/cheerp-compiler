@@ -162,6 +162,9 @@ bool isInlineable(const llvm::Instruction& I, const PointerAnalyzer& PA);
 // A function needs a locals stack only if it has such a call.
 bool callCanObserveFrame(const llvm::CallBase& CB);
 
+// CheerpOS: Returns the cheerp_locals_stack intrinsic of the function, or null if there is no locals stack
+const llvm::Instruction* getLocalsStack(const llvm::Function& F);
+
 bool mayContainSideEffects(const llvm::Value* V, const PointerAnalyzer& PA);
 
 llvm::Function* getMainFunction(llvm::Module& module);
