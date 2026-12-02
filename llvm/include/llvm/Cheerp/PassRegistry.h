@@ -36,7 +36,6 @@
 #include "llvm/Cheerp/StructMemFuncLowering.h"
 #include "llvm/Cheerp/ConstantExprLowering.h"
 #include "llvm/Cheerp/CheckedLoadStore.h"
-#include "llvm/Cheerp/SpillLocals.h"
 #include "llvm/Cheerp/InvokeWrapping.h"
 #include "llvm/Cheerp/FFIWrapping.h"
 #include "llvm/Cheerp/StoreMerging.h"

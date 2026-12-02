@@ -38,7 +38,6 @@ add_llvm_component_library(LLVMCheerpUtils
   ThreadLocalLowering.cpp
   LowerGlobalDestructors.cpp
   CheckedLoadStore.cpp
-  SpillLocals.cpp
   )
 
 add_dependencies(LLVMCheerpUtils intrinsics_gen)
