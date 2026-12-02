@@ -138,7 +138,7 @@ bool AllocaLowering::runOnFunction(Function& F, DominatorTree& DT, cheerp::Globa
 			else if (CallInst * ci = dyn_cast<CallInst>(it))
 			{
 				Function* calledFunc = ci->getCalledFunction();
-				if(!calledFunc || !calledFunc->getIntrinsicID())
+				if(cheerp::callCanObserveFrame(*ci))
 					isLeafFunction = false;
 				// Add only `vastart`s used in asmjs functions
 				if (asmjs && calledFunc && calledFunc->getIntrinsicID() == Intrinsic::vastart)
