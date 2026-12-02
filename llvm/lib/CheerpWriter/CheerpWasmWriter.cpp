@@ -3116,6 +3116,21 @@ bool CheerpWasmWriter::compileInlineInstruction(WasmBuffer& code, const Instruct
 						compileOperand(code, ci.getOperand(0));
 						encodeInst(WasmS32Opcode::I32_CONST, (currentFun->arg_size() + localMap.size()) * 8, code);
 						encodeInst(WasmOpcode::I32_SUB, code);
+						// Keep the address in its reserved local, see compileLocalStore. CheerpOS needs
+						// to find it when resuming execution, so the local is stored in its own slot
+						encodeInst(WasmU32Opcode::TEE_LOCAL, localsStackReservedLocal, code);
+						encodeInst(WasmU32Opcode::GET_LOCAL, localsStackReservedLocal, code);
+						encodeInst(WasmU32U32Opcode::I32_STORE, 2, localsStackReservedLocal * 8, code);
+						// Store everything that was assigned before the address of the locals stack was available
+						for(const Argument& arg: currentFun->args())
+						{
+							if(registerize.isLiveAcrossCalls(&arg))
+								compileLocalStore(code, &arg, /*stackIsEmpty*/false);
+						}
+						for(const Instruction* delayed: delayedLocalStores)
+							compileLocalStore(code, delayed, /*stackIsEmpty*/false);
+						delayedLocalStores.clear();
+						encodeInst(WasmU32Opcode::GET_LOCAL, localsStackReservedLocal, code);
 						return false;
 					}
 					case Intrinsic::cheerp_local_store:
@@ -4096,6 +4111,76 @@ bool CheerpWasmWriter::compileInlineInstruction(WasmBuffer& code, const Instruct
 	return false;
 }
 
+// CheerpOS needs to observe the frame of functions that are stopped at a call (fork, longjmp),
+// and the same is true for code that scans the stack. For this purpose local N of a function is
+// stored in slot N of its locals stack, each slot being 8 bytes. Registerize decides which values
+// need to be stored (see isLiveAcrossCalls), we store them right after they are assigned.
+// The address of the locals stack is needed for every store, but there are no explicit uses in
+// the IR. We keep it in a reserved local, so that it stays valid for the whole function.
+void CheerpWasmWriter::compileLocalStore(WasmBuffer& code, const llvm::Value* v, bool stackIsEmpty)
+{
+	auto encodeStore = [&](llvm::Type* ty, uint32_t localId) {
+		assert(localId < (currentFun->arg_size() + localMap.size()));
+		uint32_t offset = localId * 8;
+		if(ty->isIntegerTy(64))
+			encodeInst(WasmU32U32Opcode::I64_STORE, 3, offset, code);
+		else if(ty->isIntegerTy() || ty->isPointerTy())
+			encodeInst(WasmU32U32Opcode::I32_STORE, 2, offset, code);
+		else if (ty->isDoubleTy())
+			encodeInst(WasmU32U32Opcode::F64_STORE, 3, offset, code);
+		else if (ty->isFloatTy())
+			encodeInst(WasmU32U32Opcode::F32_STORE, 2, offset, code);
+		else
+			report_fatal_error("Unsupported value type in the locals stack");
+	};
+	// We might be in the middle of rendering another instruction, with its operands on the stack.
+	// Make sure the values are loaded from their locals
+	teeLocals.addIndentation(code);
+	llvm::Type* valueType = v->getType();
+	if(const Argument* arg = dyn_cast<Argument>(v))
+	{
+		encodeInst(WasmU32Opcode::GET_LOCAL, localsStackReservedLocal, code);
+		compileOperand(code, v);
+		encodeStore(valueType, arg->getArgNo());
+	}
+	else if(StructType* STy = dyn_cast<StructType>(valueType))
+	{
+		// Aggregates are expanded to multiple local registers; store each element.
+		const Instruction* inst = cast<Instruction>(v);
+		for(const auto& ie : getInstElems(inst, PA))
+		{
+			encodeInst(WasmU32Opcode::GET_LOCAL, localsStackReservedLocal, code);
+			compileAggregateElem(code, v, ie.structIdx);
+			uint32_t regId = registerize.getRegisterId(inst, ie.totalIdx, EdgeContext::emptyContext());
+			encodeStore(STy->getElementType(ie.structIdx), localMap.at(regId));
+		}
+	}
+	else
+	{
+		const Instruction* inst = cast<Instruction>(v);
+		encodeInst(WasmU32Opcode::GET_LOCAL, localsStackReservedLocal, code);
+		compileOperand(code, v);
+		encodeStore(valueType, localMap.at(registerize.getRegisterId(inst, 0, EdgeContext::emptyContext())));
+	}
+	teeLocals.decreaseIndentation(code, /*performCheck*/false);
+	// Same as after assigning a local, the next instruction might take the value from the stack
+	if(stackIsEmpty)
+		teeLocals.instructionStart(code);
+}
+
+// This must be called after the local of an instruction has been set
+void CheerpWasmWriter::compileLocalStoresAfter(WasmBuffer& code, const llvm::Instruction& I)
+{
+	if(!registerize.isLiveAcrossCalls(&I))
+		return;
+	// The address is available as soon as the intrinsic has been rendered, the values
+	// assigned before are stored there
+	if(compiled.count(currentLocalsStack))
+		compileLocalStore(code, &I);
+	else
+		delayedLocalStores.push_back(&I);
+}
+
 void CheerpWasmWriter::compileInstructionAndSet(WasmBuffer& code, const llvm::Instruction& I)
 {
 	if (compiled.count(&I) || I.getParent() != currentBB)
@@ -4157,6 +4242,8 @@ void CheerpWasmWriter::compileInstructionAndSet(WasmBuffer& code, const llvm::In
 		}
 	}
 	teeLocals.instructionStart(code);
+	if(currentLocalsStack && !ret && !I.getType()->isVoidTy() && !I.use_empty())
+		compileLocalStoresAfter(code, I);
 }
 
 bool CheerpWasmWriter::shouldDefer(const llvm::Instruction* I) const
@@ -4201,6 +4288,16 @@ void CheerpWasmWriter::compileBB(WasmBuffer& code, const BasicBlock& BB, const P
 		teeLocals.instructionStart(code);
 	}
 
+	// CheerpOS: Store the phis at the beginning of the block, after they have been assigned
+	// on the incoming edges. The block is never removed by the token optimizer in this case.
+	if(currentLocalsStack)
+	{
+		for(const PHINode& phi: BB.phis())
+		{
+			if(registerize.isLiveAcrossCalls(&phi))
+				compileLocalStore(code, &phi);
+		}
+	}
 	for(;I!=IE;++I)
 	{
 		//Calculate dependencies for each get local in a tree of inlineable instructions
@@ -4302,6 +4399,7 @@ void CheerpWasmWriter::compileBB(WasmBuffer& code, const BasicBlock& BB, const P
 					if (isa<Instruction>(op))
 						queue.push_back(cast<Instruction>(op));
 			}
+
 
 			if (mayHaveSideEffects)
 			{
@@ -4772,10 +4870,19 @@ void CheerpWasmWriter::compileMethod(WasmBuffer& code, const Function& F)
 	// Reserve an integer local in CheerpOS mode to encode the re-enter position
 	if(isCheerpOS)
 	{
+		auto& integerLocals = locals.at((int)Registerize::INTEGER);
+		// The address of the locals stack also needs a reserved local, see compileLocalStore
+		currentLocalsStack = getLocalsStack(F);
+		assert(delayedLocalStores.empty());
+		if(currentLocalsStack)
+		{
+			localsStackReservedLocal = numArgs + integerLocals;
+			localMap.push_back(localsStackReservedLocal);
+			integerLocals++;
+		}
 		// Append one additional local at the end of the map, it is
 		// used to keep track of the re-enter address when the
 		// exception landing pad is used
-		auto& integerLocals = locals.at((int)Registerize::INTEGER);
 		localMap.push_back(numArgs + integerLocals);
 		integerLocals++;
 	}
