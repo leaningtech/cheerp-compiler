@@ -188,29 +188,32 @@ void Registerize::computeLiveRangeForAllocas(const Function& F)
 #endif
 }
 
+void Registerize::markLiveFromUses(BlocksState& blocksState, Value& V)
+{
+	// Start from each use and trace up until the definition is found
+	for(Use& U: V.uses())
+	{
+		Instruction* userI = cast<Instruction>(U.getUser());
+		BasicBlock* useBB=userI->getParent();
+		if(PHINode* phi=dyn_cast<PHINode>(userI))
+		{
+			// We want to set the value as alive at the end of the predecessor
+			// And start going up from the predecessor itself
+			useBB=phi->getIncomingBlock(U.getOperandNo());
+			BlockState& blockState=blocksState[useBB];
+			blockState.addLiveOut(&V);
+		}
+		doUpAndMark(blocksState, useBB, &V);
+	}
+}
+
 Registerize::LiveRangesTy Registerize::computeLiveRanges(Function& F, const InstIdMapTy& instIdMap, cheerp::PointerAnalyzer & PA)
 {
 	BlocksState blocksState;
 	for(BasicBlock& BB: F)
 	{
 		for(Instruction& I: BB)
-		{
-			// Start from each use and trace up until the definition is found
-			for(Use& U: I.uses())
-			{
-				Instruction* userI = cast<Instruction>(U.getUser());
-				BasicBlock* useBB=userI->getParent();
-				if(PHINode* phi=dyn_cast<PHINode>(userI))
-				{
-					// We want to set instruction I as alive at the end of the predecessor
-					// And start going up from the predecessor itself
-					useBB=phi->getIncomingBlock(U.getOperandNo());
-					BlockState& blockState=blocksState[useBB];
-					blockState.addLiveOut(&I);
-				}
-				doUpAndMark(blocksState, useBB, &I);
-			}
-		}
+			markLiveFromUses(blocksState, I);
 	}
 	// Remove verbose debugging output
 #ifdef VERBOSEDEBUG
@@ -218,7 +221,7 @@ Registerize::LiveRangesTy Registerize::computeLiveRanges(Function& F, const Inst
 	{
 		llvm::errs() << "Block:\n" << *it.first << "\n";
 		llvm::errs() << "Inst out:\n";
-		for(Instruction* I: it.second.outSet)
+		for(Value* I: it.second.outSet)
 			llvm::errs() << *I << "\n";
 	}
 #endif
@@ -244,17 +247,19 @@ void Registerize::computeLiveAcrossCalls(const Function& F, const InstIdMapTy& i
 		liveAcrossCalls.insert(it.first.instruction);
 }
 
-void Registerize::doUpAndMark(BlocksState& blocksState, BasicBlock* BB, Instruction* I)
+void Registerize::doUpAndMark(BlocksState& blocksState, BasicBlock* BB, Value* V)
 {
+	// Only instructions are defined in a block, this is null for any other value
+	Instruction* I = dyn_cast<Instruction>(V);
 	// Defined here, no propagation needed
-	if(I->getParent()==BB && !isa<PHINode>(I))
+	if(I && I->getParent()==BB && !isa<PHINode>(I))
 		return;
 	BlockState& blockState=blocksState[BB];
 	// Already propagated
-	if(blockState.isLiveIn(I))
+	if(blockState.isLiveIn(V))
 		return;
-	blockState.setLiveIn(I);
-	if(I->getParent()==BB && isa<PHINode>(I))
+	blockState.setLiveIn(V);
+	if(I && I->getParent()==BB && isa<PHINode>(I))
 		return;
 	// Run on predecessor blocks
 #ifndef NDEBUG
@@ -267,11 +272,12 @@ void Registerize::doUpAndMark(BlocksState& blocksState, BasicBlock* BB, Instruct
 #endif
 		BasicBlock* pred=*it;
 		BlockState& predBlockState=blocksState[pred];
-		if(!predBlockState.isLiveOut(I))
-			predBlockState.addLiveOut(I);
-		doUpAndMark(blocksState, pred, I);
+		if(!predBlockState.isLiveOut(V))
+			predBlockState.addLiveOut(V);
+		doUpAndMark(blocksState, pred, V);
 	}
-	assert(hasPreds);
+	// Values that are not instructions stop at the entry block
+	assert(hasPreds || !I);
 }
 
 void Registerize::assignInstructionsIds(InstIdMapTy& instIdMap, const Function& F, AllocaSetTy& allocaSet, const PointerAnalyzer* PA)
@@ -349,8 +355,9 @@ uint32_t Registerize::dfsLiveRangeInBlock(BlocksState& blocksState, LiveRangesTy
 	// Extend the live range of live-out instrution to the end of the block
 	uint32_t endOfBlockIndex=nextIndex;
 	Instruction* term=BB.getTerminator();
-	for(Instruction* outLiveInst: blockState.outSet)
+	for(Value* outLive: blockState.outSet)
 	{
+		Instruction* outLiveInst = cast<Instruction>(outLive);
 		// If inlineable we need to extend the life of the not-inlineable operands
 		if (isInlineable(*outLiveInst, PA))
 		{

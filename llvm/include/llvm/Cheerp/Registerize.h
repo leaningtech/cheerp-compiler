@@ -1682,22 +1682,22 @@ private:
 	// Temporary data structures used while exploring the CFG
 	struct BlockState
 	{
-		llvm::Instruction* inInst;
-		llvm::SmallVector<llvm::Instruction*, 4> outSet;
-		void addLiveOut(llvm::Instruction* I)
+		llvm::Value* inInst;
+		llvm::SmallVector<llvm::Value*, 4> outSet;
+		void addLiveOut(llvm::Value* I)
 		{
 			if(outSet.empty() || outSet.back()!=I)
 				outSet.push_back(I);
 		}
-		void setLiveIn(llvm::Instruction* I)
+		void setLiveIn(llvm::Value* I)
 		{
 			inInst=I;
 		}
-		bool isLiveOut(llvm::Instruction* I) const
+		bool isLiveOut(llvm::Value* I) const
 		{
 			return !outSet.empty() && outSet.back()==I;
 		}
-		bool isLiveIn(llvm::Instruction* I) const
+		bool isLiveIn(llvm::Value* I) const
 		{
 			return inInst==I;
 		}
@@ -1763,7 +1763,8 @@ private:
 
 	LiveRangesTy computeLiveRanges(llvm::Function& F, const InstIdMapTy& instIdMap, cheerp::PointerAnalyzer& PA);
 	void computeLiveAcrossCalls(const llvm::Function& F, const InstIdMapTy& instIdMap, const LiveRangesTy& liveRanges, const PointerAnalyzer& PA);
-	void doUpAndMark(BlocksState& blocksState, llvm::BasicBlock* BB, llvm::Instruction* I);
+	void markLiveFromUses(BlocksState& blocksState, llvm::Value& V);
+	void doUpAndMark(BlocksState& blocksState, llvm::BasicBlock* BB, llvm::Value* V);
 	static void assignInstructionsIds(InstIdMapTy& instIdMap, const llvm::Function& F, AllocaSetTy& allocaSet, const PointerAnalyzer* PA);
 	uint32_t dfsLiveRangeInBlock(BlocksState& blockState, LiveRangesTy& liveRanges, const InstIdMapTy& instIdMap,
 					llvm::BasicBlock& BB, cheerp::PointerAnalyzer& PA, uint32_t nextIndex, uint32_t codePathId);
