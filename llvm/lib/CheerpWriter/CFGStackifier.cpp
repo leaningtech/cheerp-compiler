@@ -992,9 +992,16 @@ void TokenListOptimizer::removeEmptyBasicBlocks()
 	passStart();
 	for_each_kind<Token::TK_BasicBlock>([&](Token* BBT)
 	{
-		if (isNumStatementsLessThan<1>(BBT->getBB(), PA, R)
-			&& !isa<UnreachableInst>(BBT->getBB()->getTerminator()))
-			erase(BBT);
+		const BasicBlock* BB = BBT->getBB();
+		if (!isNumStatementsLessThan<1>(BB, PA, R) || isa<UnreachableInst>(BB->getTerminator()))
+			return;
+		// CheerpOS: We need to keep the block if any phi must be stored in the locals stack
+		for (const PHINode& phi: BB->phis())
+		{
+			if (R.isLiveAcrossCalls(&phi))
+				return;
+		}
+		erase(BBT);
 	});
 }
 

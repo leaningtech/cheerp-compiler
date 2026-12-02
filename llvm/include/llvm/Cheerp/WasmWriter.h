@@ -90,6 +90,11 @@ private:
 	llvm::FunctionAnalysisManager& FAM;
 	llvm::DataLayout targetData;
 	const llvm::Function* currentFun;
+	// CheerpOS: The locals stack of the current function, see compileLocalStore
+	const llvm::Instruction* currentLocalsStack;
+	// The local reserved for its address
+	uint32_t localsStackReservedLocal;
+	std::vector<const llvm::Instruction*> delayedLocalStores;
 	Registerize & registerize;
 
 	llvm::LLVMContext& Ctx;
@@ -492,6 +497,8 @@ public:
 		FAM(MAM.getResult<llvm::FunctionAnalysisManagerModuleProxy>(m).getManager()),
 		targetData(&m),
 		currentFun(NULL),
+		currentLocalsStack(NULL),
+		localsStackReservedLocal(0),
 		registerize(registerize),
 		Ctx(C),
 		edgeContext(),
@@ -517,6 +524,8 @@ public:
 	void compileConstantExpr(WasmBuffer& code, const llvm::ConstantExpr* ce);
 	void compileConstant(WasmBuffer& code, const llvm::Constant* c, bool forGlobalInit);
 	void compileInstructionAndSet(WasmBuffer& code, const llvm::Instruction& I);
+	void compileLocalStore(WasmBuffer& code, const llvm::Value* v, bool stackIsEmpty = true);
+	void compileLocalStoresAfter(WasmBuffer& code, const llvm::Instruction& I);
 	void compileOperand(WasmBuffer& code, const llvm::Value* v);
 	void compileAggregateElem(WasmBuffer& code, const llvm::Value* v, uint32_t elemIdx);
 	void compileSignedInteger(WasmBuffer& code, const llvm::Value* v, bool forComparison);
