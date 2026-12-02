@@ -137,6 +137,24 @@ static bool isRenderedFirstInWasm(const Instruction& user, const Instruction& op
 	return user.getOperand(0) == &operand;
 }
 
+// The frame of a function can only be observed while the function is stopped at a call. This
+// happens when CheerpOS needs to resume execution from that call (fork, longjmp), or when code
+// running in a callee scans the stack (conservative garbage collection).
+//
+// We can safely ignore callees that do not access memory and do not unwind, since they can
+// neither read the stack nor do a system call.
+// NOTE: This reasoning does not extend to groups of functions that only call each other,
+//       stack scanning code might be such a group.
+bool callCanObserveFrame(const CallBase& CB)
+{
+	const Function* calledFunc = CB.getCalledFunction();
+	// We assume that no intrinsic can observe the frame, including the ones that are lowered to
+	// library calls. Add the exceptions here if any is found.
+	if(calledFunc && calledFunc->getIntrinsicID())
+		return false;
+	return !(CB.doesNotAccessMemory() && CB.doesNotThrow());
+}
+
 bool isInlineable(const Instruction& I, const PointerAnalyzer& PA)
 {
 	InlineableCache cache(PA);

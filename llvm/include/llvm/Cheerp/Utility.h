@@ -158,6 +158,10 @@ private:
 
 bool isInlineable(const llvm::Instruction& I, const PointerAnalyzer& PA);
 
+// CheerpOS: Returns true if the callee of this call may look at the frame of the caller.
+// A function needs a locals stack only if it has such a call.
+bool callCanObserveFrame(const llvm::CallBase& CB);
+
 bool mayContainSideEffects(const llvm::Value* V, const PointerAnalyzer& PA);
 
 llvm::Function* getMainFunction(llvm::Module& module);
