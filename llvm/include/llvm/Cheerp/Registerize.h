@@ -1317,7 +1317,9 @@ public:
 	};
 	bool hasRegisters(const llvm::Instruction* I) const;
 	// CheerpOS: Returns true if the value (an argument or an instruction with registers) must be
-	// stored in its slot of the locals stack. For now this is every value of a function that has one.
+	// stored in its slot of the locals stack. This is the case when the value is live across
+	// a call that can observe the frame, see callCanObserveFrame.
+	// NOTE: The writer must not move instructions across such calls for this to stay valid
 	bool isLiveAcrossCalls(const llvm::Value* V) const
 	{
 		return liveAcrossCalls.count(V);
@@ -1491,6 +1493,17 @@ private:
 	};
 	// Map from instructions to their live ranges
 	typedef std::map<InstElem, InstructionLiveRange, CompareInstElem> LiveRangesTy;
+	// CheerpOS: Data collected while computing the live ranges of a function with a locals stack,
+	// used to find the values that are live across calls
+	struct FrameObserversState
+	{
+		// The identifiers of the calls that can observe the frame. We need to keep track separately
+		// of the calls that are rendered inside their user, in this case it's the identifier of the user
+		llvm::SmallVector<uint32_t, 4> atCall;
+		llvm::SmallVector<uint32_t, 4> inUser;
+		// Arguments have no register, but we need their live ranges as well
+		llvm::DenseMap<const llvm::Argument*, InstructionLiveRange> argRanges;
+	};
 	struct RegisterRange
 	{
 		LiveRange range;
@@ -1761,15 +1774,19 @@ private:
 	};
 
 
-	LiveRangesTy computeLiveRanges(llvm::Function& F, const InstIdMapTy& instIdMap, cheerp::PointerAnalyzer& PA);
-	void computeLiveAcrossCalls(const llvm::Function& F, const InstIdMapTy& instIdMap, const LiveRangesTy& liveRanges, const PointerAnalyzer& PA);
+	LiveRangesTy computeLiveRanges(llvm::Function& F, const InstIdMapTy& instIdMap, cheerp::PointerAnalyzer& PA, FrameObserversState* frameObservers);
+	static void collectUsePositions(const llvm::Value* V, const InstIdMapTy& instIdMap, const PointerAnalyzer& PA,
+					llvm::SmallVectorImpl<uint32_t>& positions);
+	static bool isLiveAcrossAnyCall(const FrameObserversState& observers, const LiveRange& range, uint32_t defId);
+	void computeLiveAcrossCalls(const InstIdMapTy& instIdMap, const LiveRangesTy& liveRanges, FrameObserversState& observers);
 	void markLiveFromUses(BlocksState& blocksState, llvm::Value& V);
 	void doUpAndMark(BlocksState& blocksState, llvm::BasicBlock* BB, llvm::Value* V);
 	static void assignInstructionsIds(InstIdMapTy& instIdMap, const llvm::Function& F, AllocaSetTy& allocaSet, const PointerAnalyzer* PA);
 	uint32_t dfsLiveRangeInBlock(BlocksState& blockState, LiveRangesTy& liveRanges, const InstIdMapTy& instIdMap,
-					llvm::BasicBlock& BB, cheerp::PointerAnalyzer& PA, uint32_t nextIndex, uint32_t codePathId);
+					llvm::BasicBlock& BB, cheerp::PointerAnalyzer& PA, uint32_t nextIndex, uint32_t codePathId,
+					FrameObserversState* frameObservers);
 	void extendRangeForUsedOperands(llvm::Instruction& I, LiveRangesTy& liveRanges, cheerp::PointerAnalyzer& PA,
-					uint32_t thisIndex, uint32_t codePathId);
+					uint32_t thisIndex, uint32_t codePathId, FrameObserversState* frameObservers);
 	uint32_t assignToRegisters(llvm::Function& F, const InstIdMapTy& instIdMap, const LiveRangesTy& liveRanges, const PointerAnalyzer& PA);
 	uint32_t findOrCreateRegister(llvm::SmallVector<RegisterRange, 4>& registers, const InstructionLiveRange& range,
 					REGISTER_KIND kind);

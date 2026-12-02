@@ -129,9 +129,13 @@ void Registerize::assignRegistersToInstructions(Function& F, cheerp::PointerAnal
 	// Assign sequential identifiers to all instructions
 	assignInstructionsIds(instIdMap, F, allocaSet, &PA);
 	// First, build live ranges for all instructions
-	LiveRangesTy liveRanges=computeLiveRanges(F, instIdMap, PA);
+	// CheerpOS: In functions with a locals stack we also keep track of the calls that can observe the frame
+	FrameObserversState observers;
+	FrameObserversState* frameObservers = getLocalsStack(F) ? &observers : nullptr;
+	LiveRangesTy liveRanges=computeLiveRanges(F, instIdMap, PA, frameObservers);
 	// CheerpOS: Find which values need to be stored in the locals stack
-	computeLiveAcrossCalls(F, instIdMap, liveRanges, PA);
+	if(frameObservers)
+		computeLiveAcrossCalls(instIdMap, liveRanges, observers);
 	// Assign each instruction to a virtual register
 	uint32_t registersCount = assignToRegisters(F, instIdMap, liveRanges, PA);
 	NumRegisters += registersCount;
@@ -207,13 +211,25 @@ void Registerize::markLiveFromUses(BlocksState& blocksState, Value& V)
 	}
 }
 
-Registerize::LiveRangesTy Registerize::computeLiveRanges(Function& F, const InstIdMapTy& instIdMap, cheerp::PointerAnalyzer & PA)
+Registerize::LiveRangesTy Registerize::computeLiveRanges(Function& F, const InstIdMapTy& instIdMap, cheerp::PointerAnalyzer & PA,
+						FrameObserversState* frameObservers)
 {
 	BlocksState blocksState;
 	for(BasicBlock& BB: F)
 	{
 		for(Instruction& I: BB)
 			markLiveFromUses(blocksState, I);
+	}
+	// CheerpOS: Arguments are traced up to the entry block
+	if(frameObservers)
+	{
+		for(Argument& A: F.args())
+		{
+			// Arguments are defined before the first instruction, which has identifier 1
+			InstructionLiveRange& range = frameObservers->argRanges.try_emplace(&A, 1).first->second;
+			range.range.push_back(LiveRangeChunk(0, 1));
+			markLiveFromUses(blocksState, A);
+		}
 	}
 	// Remove verbose debugging output
 #ifdef VERBOSEDEBUG
@@ -227,7 +243,7 @@ Registerize::LiveRangesTy Registerize::computeLiveRanges(Function& F, const Inst
 #endif
 	// Depth first analysis of blocks, starting from the entry block
 	LiveRangesTy liveRanges(instIdMap);
-	dfsLiveRangeInBlock(blocksState, liveRanges, instIdMap, F.getEntryBlock(), PA, 1, 1);
+	dfsLiveRangeInBlock(blocksState, liveRanges, instIdMap, F.getEntryBlock(), PA, 1, 1, frameObservers);
 
 	//Check invariants
 	for(const auto& iter: liveRanges)
@@ -236,15 +252,70 @@ Registerize::LiveRangesTy Registerize::computeLiveRanges(Function& F, const Inst
 	return liveRanges;
 }
 
-void Registerize::computeLiveAcrossCalls(const Function& F, const InstIdMapTy& instIdMap, const LiveRangesTy& liveRanges, const PointerAnalyzer& PA)
+// Collect the identifiers of the instructions where a value is actually read. Inlineable users
+// are rendered at their own users, so we need to look through them
+void Registerize::collectUsePositions(const Value* V, const InstIdMapTy& instIdMap, const PointerAnalyzer& PA,
+					SmallVectorImpl<uint32_t>& positions)
 {
-	// The locals stack only exists for CheerpOS, and only in functions with calls
-	if(!getLocalsStack(F))
+	for(const Use& U: V->uses())
+	{
+		const Instruction* userI = cast<Instruction>(U.getUser());
+		if(const PHINode* phi = dyn_cast<PHINode>(userI))
+		{
+			// Phi edges are rendered after the condition of the terminator
+			userI = phi->getIncomingBlock(U)->getTerminator();
+		}
+		else if(!userI->use_empty() && isInlineable(*userI, PA))
+		{
+			collectUsePositions(userI, instIdMap, PA, positions);
+			continue;
+		}
+		// Instructions in unreachable blocks have no identifier, skip them
+		auto it = instIdMap.find(userI);
+		if(it != instIdMap.end())
+			positions.push_back(it->second);
+	}
+}
+
+// A value is live across a call if the call falls inside its live range
+bool Registerize::isLiveAcrossAnyCall(const FrameObserversState& observers, const LiveRange& range, uint32_t defId)
+{
+	for(const LiveRangeChunk& chunk: range)
+	{
+		// The first chunk starts at the definition itself, which we need to skip.
+		// In all the other chunks the value is already live at the start
+		uint32_t first = chunk.start == defId ? chunk.start + 1 : chunk.start;
+		auto atCall = std::lower_bound(observers.atCall.begin(), observers.atCall.end(), first);
+		auto inUser = std::lower_bound(observers.inUser.begin(), observers.inUser.end(), first);
+		// The chunk ends at a user. The value is not live across the user itself, but it is
+		// live across a call that is rendered inside the user
+		if((atCall != observers.atCall.end() && *atCall < chunk.end) ||
+			(inUser != observers.inUser.end() && *inUser <= chunk.end))
+		{
+			return true;
+		}
+	}
+	return false;
+}
+
+void Registerize::computeLiveAcrossCalls(const InstIdMapTy& instIdMap, const LiveRangesTy& liveRanges, FrameObserversState& observers)
+{
+	if(observers.atCall.empty() && observers.inUser.empty())
 		return;
-	for(const Argument& A: F.args())
-		liveAcrossCalls.insert(&A);
+	// The identifiers must be sorted for isLiveAcrossAnyCall
+	std::sort(observers.atCall.begin(), observers.atCall.end());
+	std::sort(observers.inUser.begin(), observers.inUser.end());
 	for(const auto& it: liveRanges)
-		liveAcrossCalls.insert(it.first.instruction);
+	{
+		const Instruction* I = it.first.instruction;
+		if(isLiveAcrossAnyCall(observers, it.second.range, instIdMap.find(I)->second))
+			liveAcrossCalls.insert(I);
+	}
+	for(const auto& it: observers.argRanges)
+	{
+		if(isLiveAcrossAnyCall(observers, it.second.range, 0))
+			liveAcrossCalls.insert(it.first);
+	}
 }
 
 void Registerize::doUpAndMark(BlocksState& blocksState, BasicBlock* BB, Value* V)
@@ -316,7 +387,8 @@ void Registerize::assignInstructionsIds(InstIdMapTy& instIdMap, const Function& 
 }
 
 uint32_t Registerize::dfsLiveRangeInBlock(BlocksState& blocksState, LiveRangesTy& liveRanges, const InstIdMapTy& instIdMap,
-					BasicBlock& BB, cheerp::PointerAnalyzer & PA, uint32_t nextIndex, uint32_t codePathId)
+					BasicBlock& BB, cheerp::PointerAnalyzer & PA, uint32_t nextIndex, uint32_t codePathId,
+					FrameObserversState* frameObservers)
 {
 	BlockState& blockState=blocksState[&BB];
 	if(blockState.completed)
@@ -332,6 +404,15 @@ uint32_t Registerize::dfsLiveRangeInBlock(BlocksState& blocksState, LiveRangesTy
 		uint32_t nRegs = getNumberOfRegisters(&I, &PA);
 		uint32_t thisIndexLast = thisIndexFirst + nRegs - 1;
 		nextIndex = thisIndexLast + 1;
+		// CheerpOS: Keep track of the calls that can observe the frame
+		if(frameObservers && isa<CallBase>(I) && callCanObserveFrame(cast<CallBase>(I)))
+		{
+			// A call that is inlineable is rendered at its users, before their other operands are read
+			if(!I.use_empty() && isInlineable(I, PA))
+				collectUsePositions(&I, instIdMap, PA, frameObservers->inUser);
+			else
+				frameObservers->atCall.push_back(thisIndexFirst);
+		}
 		// Inlineable instructions extends the life of the not-inlineable instructions they use.
 		// This happens inside extendRangeForUsedOperands.
 		if (isInlineable(I, PA))
@@ -350,18 +431,24 @@ uint32_t Registerize::dfsLiveRangeInBlock(BlocksState& blocksState, LiveRangesTy
 		// This is handled below.
 		if (isa<PHINode>(I))
 			continue;
-		extendRangeForUsedOperands(I, liveRanges, PA, thisIndexLast, codePathId);
+		extendRangeForUsedOperands(I, liveRanges, PA, thisIndexLast, codePathId, frameObservers);
 	}
 	// Extend the live range of live-out instrution to the end of the block
 	uint32_t endOfBlockIndex=nextIndex;
 	Instruction* term=BB.getTerminator();
 	for(Value* outLive: blockState.outSet)
 	{
+		// CheerpOS: Arguments are only tracked to know if they are live across calls
+		if(Argument* A = dyn_cast<Argument>(outLive))
+		{
+			frameObservers->argRanges.find(A)->second.addUse(codePathId, endOfBlockIndex);
+			continue;
+		}
 		Instruction* outLiveInst = cast<Instruction>(outLive);
 		// If inlineable we need to extend the life of the not-inlineable operands
 		if (isInlineable(*outLiveInst, PA))
 		{
-			extendRangeForUsedOperands(*outLiveInst, liveRanges, PA, endOfBlockIndex, codePathId);
+			extendRangeForUsedOperands(*outLiveInst, liveRanges, PA, endOfBlockIndex, codePathId, frameObservers);
 		}
 		else
 		{
@@ -379,7 +466,7 @@ uint32_t Registerize::dfsLiveRangeInBlock(BlocksState& blocksState, LiveRangesTy
 	for(uint32_t i=0;i<term->getNumSuccessors();i++)
 	{
 		BasicBlock* succ=term->getSuccessor(i);
-		uint32_t newNextIndex=dfsLiveRangeInBlock(blocksState, liveRanges, instIdMap, *succ, PA, nextIndex, codePathId);
+		uint32_t newNextIndex=dfsLiveRangeInBlock(blocksState, liveRanges, instIdMap, *succ, PA, nextIndex, codePathId, frameObservers);
 		// If any new instruction has ben added (i.e. nextIndex if changed) update codePathId
 		if(newNextIndex!=nextIndex)
 			codePathId = newNextIndex;
@@ -389,19 +476,22 @@ uint32_t Registerize::dfsLiveRangeInBlock(BlocksState& blocksState, LiveRangesTy
 }
 
 void Registerize::extendRangeForUsedOperands(Instruction& I, LiveRangesTy& liveRanges, cheerp::PointerAnalyzer& PA,
-						uint32_t thisIndex, uint32_t codePathId)
+						uint32_t thisIndex, uint32_t codePathId, FrameObserversState* frameObservers)
 {
 	assert(codePathId <= thisIndex);
 
 	for(Value* op: I.operands())
 	{
+		// CheerpOS: Arguments are only tracked to know if they are live across calls
+		if(frameObservers && isa<Argument>(op) && codePathId!=thisIndex)
+			frameObservers->argRanges.find(cast<Argument>(op))->second.addUse(codePathId, thisIndex);
 		Instruction* usedI = dyn_cast<Instruction>(op);
 		// Uses which are not instruction do not require live range analysis
 		if(!usedI)
 			continue;
 		// Recursively traverse inlineable operands
 		if(isInlineable(*usedI, PA))
-			extendRangeForUsedOperands(*usedI, liveRanges, PA, thisIndex, codePathId);
+			extendRangeForUsedOperands(*usedI, liveRanges, PA, thisIndex, codePathId, frameObservers);
 		else
 		{
 			for (const auto& ie: getInstElems(usedI, PA))
