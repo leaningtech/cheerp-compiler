@@ -159,7 +159,8 @@ private:
 bool isInlineable(const llvm::Instruction& I, const PointerAnalyzer& PA);
 
 // CheerpOS: Returns true if the callee of this call may look at the frame of the caller.
-// A function needs a locals stack only if it has such a call.
+// A function needs a locals stack only if it has such a call, and only the values that are live
+// across one need to be stored there, see Registerize::isLiveAcrossCalls.
 bool callCanObserveFrame(const llvm::CallBase& CB);
 
 // CheerpOS: Returns the cheerp_locals_stack intrinsic of the function, or null if there is no locals stack

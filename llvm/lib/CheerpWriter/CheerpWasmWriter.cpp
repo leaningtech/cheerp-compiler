@@ -4066,8 +4066,9 @@ bool CheerpWasmWriter::compileInlineInstruction(WasmBuffer& code, const Instruct
 
 // CheerpOS needs to observe the frame of functions that are stopped at a call (fork, longjmp),
 // and the same is true for code that scans the stack. For this purpose local N of a function is
-// stored in slot N of its locals stack, each slot being 8 bytes. Registerize decides which values
-// need to be stored (see isLiveAcrossCalls), we store them right after they are assigned.
+// stored in slot N of its locals stack, each slot being 8 bytes. We only store values that are
+// live across a call that can observe the frame (see Registerize::isLiveAcrossCalls), right
+// after they are assigned. The slots of the other values are never read and contain stale data.
 // The address of the locals stack is needed for every store, but there are no explicit uses in
 // the IR. We keep it in a reserved local, so that it stays valid for the whole function.
 void CheerpWasmWriter::compileLocalStore(WasmBuffer& code, const llvm::Value* v, bool stackIsEmpty)
@@ -4251,6 +4252,12 @@ void CheerpWasmWriter::compileBB(WasmBuffer& code, const BasicBlock& BB, const P
 				compileLocalStore(code, &phi);
 		}
 	}
+	// CheerpOS: Keep track of the instructions rendered since the last call that can observe the
+	// frame, and of the instruction that renders such call. We must not move instructions across
+	// these calls, since Registerize computes liveness across them assuming the order of the block.
+	const llvm::Instruction* lastFrameObserver = nullptr;
+	std::vector<const llvm::Instruction*> sinceFrameObserver;
+
 	for(;I!=IE;++I)
 	{
 		//Calculate dependencies for each get local in a tree of inlineable instructions
@@ -4334,6 +4341,7 @@ void CheerpWasmWriter::compileBB(WasmBuffer& code, const BasicBlock& BB, const P
 
 			bool mayHaveSideEffects = I->mayHaveSideEffects();
 			bool mayReadFromMemory = I->mayReadFromMemory();
+			bool observesFrame = currentLocalsStack && isa<CallBase>(*I) && callCanObserveFrame(cast<CallBase>(*I));
 			std::vector<const Instruction*> queue;
 			for (auto & op : I->operands())
 				if (isa<Instruction>(op))
@@ -4348,11 +4356,27 @@ void CheerpWasmWriter::compileBB(WasmBuffer& code, const BasicBlock& BB, const P
 					mayReadFromMemory = true;
 				if (curr->mayHaveSideEffects())
 					mayHaveSideEffects = true;
+				if (currentLocalsStack && isa<CallBase>(curr) && callCanObserveFrame(*cast<CallBase>(curr)))
+					observesFrame = true;
 				for (auto & op : curr->operands())
 					if (isa<Instruction>(op))
 						queue.push_back(cast<Instruction>(op));
 			}
 
+			if (currentLocalsStack)
+			{
+				if (lastFrameObserver)
+					memoryDependencies[&*I].insert(lastFrameObserver);
+				if (observesFrame)
+				{
+					for (auto& x: sinceFrameObserver)
+						memoryDependencies[&*I].insert(x);
+					sinceFrameObserver.clear();
+					lastFrameObserver = &*I;
+				}
+				else
+					sinceFrameObserver.push_back(&*I);
+			}
 
 			if (mayHaveSideEffects)
 			{
