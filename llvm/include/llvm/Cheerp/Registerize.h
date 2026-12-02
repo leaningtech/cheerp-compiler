@@ -1316,6 +1316,12 @@ public:
 		cheerp::DeterministicUnorderedMap<T, uint32_t, RestrictionsLifted::NoErasure | RestrictionsLifted::NoDeterminism> map;
 	};
 	bool hasRegisters(const llvm::Instruction* I) const;
+	// CheerpOS: Returns true if the value (an argument or an instruction with registers) must be
+	// stored in its slot of the locals stack. For now this is every value of a function that has one.
+	bool isLiveAcrossCalls(const llvm::Value* V) const
+	{
+		return liveAcrossCalls.count(V);
+	}
 	uint32_t getRegisterId(const llvm::Instruction* I, uint32_t elemIdx, const EdgeContext& edgeContext) const;
 	llvm::SmallVector<uint32_t, 2> getAllRegisterIds(const llvm::Instruction* I, const EdgeContext& edgeContext) const;
 
@@ -1426,6 +1432,7 @@ private:
 	};
 	EdgeRegistersMap edgeRegistersMap;
 
+	llvm::DenseSet<const llvm::Value*> liveAcrossCalls;
 	llvm::DenseMap<const llvm::AllocaInst*, LiveRange> allocaLiveRanges;
 	llvm::DenseMap<const llvm::Function*, std::vector<RegisterInfo>> registersForFunctionMap;
 	const bool froundAvailable;
@@ -1755,6 +1762,7 @@ private:
 
 
 	LiveRangesTy computeLiveRanges(llvm::Function& F, const InstIdMapTy& instIdMap, cheerp::PointerAnalyzer& PA);
+	void computeLiveAcrossCalls(const llvm::Function& F, const InstIdMapTy& instIdMap, const LiveRangesTy& liveRanges, const PointerAnalyzer& PA);
 	void doUpAndMark(BlocksState& blocksState, llvm::BasicBlock* BB, llvm::Instruction* I);
 	static void assignInstructionsIds(InstIdMapTy& instIdMap, const llvm::Function& F, AllocaSetTy& allocaSet, const PointerAnalyzer* PA);
 	uint32_t dfsLiveRangeInBlock(BlocksState& blockState, LiveRangesTy& liveRanges, const InstIdMapTy& instIdMap,

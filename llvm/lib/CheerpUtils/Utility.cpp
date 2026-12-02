@@ -155,6 +155,20 @@ bool callCanObserveFrame(const CallBase& CB)
 	return !(CB.doesNotAccessMemory() && CB.doesNotThrow());
 }
 
+const Instruction* getLocalsStack(const Function& F)
+{
+	if(F.empty())
+		return nullptr;
+	// The intrinsic is always added by AllocaLowering to the entry block
+	for(const Instruction& I: F.getEntryBlock())
+	{
+		const IntrinsicInst* II = dyn_cast<IntrinsicInst>(&I);
+		if(II && II->getIntrinsicID() == Intrinsic::cheerp_locals_stack)
+			return II;
+	}
+	return nullptr;
+}
+
 bool isInlineable(const Instruction& I, const PointerAnalyzer& PA)
 {
 	InlineableCache cache(PA);
