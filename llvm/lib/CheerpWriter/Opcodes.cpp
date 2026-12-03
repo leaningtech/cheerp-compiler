@@ -390,7 +390,7 @@ void CheerpWriter::compileBitCastOffset(const llvm::User* bi, PARENT_PRIORITY pa
 		}
 	}
 
-	compilePointerOffset(bi->getOperand(0), parentPrio, true);
+	compilePointerOffsetTyped(bi->getOperand(0), getPointerElementTypeForValue(bi, false), parentPrio, true);
 }
 
 void CheerpWriter::compileSelect(const llvm::User* select, const llvm::Value* cond, const llvm::Value* lhs, const llvm::Value* rhs, PARENT_PRIORITY parentPrio)

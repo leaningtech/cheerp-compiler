@@ -377,6 +377,12 @@ public:
   Value *EmitPointerToBoolConversion(Value *V, QualType QT) {
     Value *Zero = CGF.CGM.getNullPointer(cast<llvm::PointerType>(V->getType()), QT);
 
+    bool asmjs = CGF.CurFn && CGF.CurFn->getSection() == StringRef("asmjs");
+
+    if (CGF.getLangOpts().Cheerp && !asmjs) {
+      EmitElementTypeIntrinsic(V, QT);
+    }
+
     return Builder.CreateICmpNE(V, Zero, "tobool");
   }
 
@@ -1636,6 +1642,25 @@ void ScalarExprEmitter::EmitElementTypeIntrinsic(Value *V, QualType Ty) {
                                   : CGF.ConvertTypeForMem(Ty->getPointeeType());
   llvm::Function *F = CGF.CGM.getIntrinsic(
       llvm::Intrinsic::cheerp_pointer_element_type, {LLVMTy});
+
+  // Attempt to emit the intrinsic immediately after the defining instruction.
+  llvm::IRBuilderBase::InsertPointGuard Guard(Builder);
+  if (auto *Arg = dyn_cast<llvm::Argument>(V)) {
+    // For arguments: insert in entry block.
+    llvm::BasicBlock &Entry = Arg->getParent()->getEntryBlock();
+    Builder.SetInsertPoint(&Entry, Entry.getFirstInsertionPt());
+  } else if (auto *Inv = dyn_cast<llvm::InvokeInst>(V)) {
+    // For invoke: insert at start of destination block (after PHIs).
+    llvm::BasicBlock *Dest = Inv->getNormalDest();
+    Builder.SetInsertPoint(Dest, Dest->getFirstInsertionPt());
+  } else if (auto *I = dyn_cast<llvm::Instruction>(V)) {
+    // For instructions: insert immediately after the instruction (still skipping PHIs).
+    if (isa<llvm::PHINode>(I))
+      Builder.SetInsertPoint(I->getParent(), I->getParent()->getFirstInsertionPt());
+    else
+      Builder.SetInsertPoint(I->getParent(), std::next(I->getIterator()));
+  }
+
   llvm::CallBase *Call = Builder.CreateCall(F, {V});
   Call->addParamAttr(0, llvm::Attribute::get(VMContext,
                                              llvm::Attribute::ElementType,

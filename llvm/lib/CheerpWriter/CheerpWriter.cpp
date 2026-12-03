@@ -531,7 +531,7 @@ void CheerpWriter::compileAllocation(const DynamicAllocInfo & info)
 	POINTER_KIND result = PA.getPointerKindAssert(info.getInstruction());
 	const ConstantInt* constantOffset = PA.getConstantOffsetForPointer(info.getInstruction());
 	bool needsDowncastArray = isa<StructType>(t) && globalDeps.needsDowncastArray(cast<StructType>(t));
-	bool needsRegular = result==REGULAR && !constantOffset;
+	bool needsRegular = (result==REGULAR || result==BYTE_LAYOUT) && !constantOffset;
 	assert(result != SPLIT_REGULAR || constantOffset);
 
 	if(needsRegular)
@@ -1862,8 +1862,7 @@ int CheerpWriter::getHeapShiftForType(Type* et)
 	}
 	else
 	{
-		llvm::errs() << "Unsupported heap access for  type " << *et << "\n";
-		llvm::report_fatal_error("Unsupported code found, please report a bug", false);
+		shift = 0;
 	}
 	return shift;
 }
@@ -1902,8 +1901,8 @@ int CheerpWriter::compileHeapForType(Type* et)
 	}
 	else
 	{
-		llvm::errs() << "Unsupported heap access for  type " << *et << "\n";
-		llvm::report_fatal_error("Unsupported code found, please report a bug", false);
+		stream << "null";
+		shift = 0;
 	}
 	return shift;
 }
@@ -4732,8 +4731,25 @@ void CheerpWriter::compileLoadElem(const LoadInst& li, Type* Ty, StructType* STy
 			assert(!isOffset);
 			compileElem(ptrOp, Ty, STy, COMPLETE_OBJECT, ptrKind, loadKind, false, structElemIdx);
 			stream << "[";
-			compileElem(ptrOp, Ty, STy, COMPLETE_OBJECT, ptrKind, loadKind, true, structElemIdx);
+			if (const ConstantInt* CI = PA.getConstantOffsetForLoad(&li))
+				compileConstantInt(CI);
+			else
+				compileElem(ptrOp, Ty, STy, COMPLETE_OBJECT, ptrKind, loadKind, true, structElemIdx);
 			stream << "]";
+		}
+		else if (valKind == REGULAR && loadKind == SPLIT_REGULAR)
+		{
+			assert(!isOffset);
+			stream << "{d:";
+			compileElem(ptrOp, Ty, STy, SPLIT_REGULAR, ptrKind, loadKind, false, structElemIdx);
+			stream << ",o:";
+			compileElem(ptrOp, Ty, STy, SPLIT_REGULAR, ptrKind, loadKind, true, structElemIdx);
+			stream << '}';
+		}
+		else if (valKind == RAW && (loadKind == REGULAR || loadKind == SPLIT_REGULAR))
+		{
+			assert(!isOffset);
+			compileElem(ptrOp, Ty, STy, RAW, ptrKind, loadKind, true, structElemIdx);
 		}
 		else
 			compileElem(ptrOp, Ty, STy, valKind, ptrKind, loadKind, isOffset, structElemIdx);
@@ -6046,9 +6062,12 @@ void CheerpWriter::compileGlobal(const GlobalVariable& G)
 			else
 				compileConstant(C, &G, C->getType(), 0, LOWEST);
 			stream << ']';
-			stream << ';' << NewLine;
-			stream << "var " << getName(&G, 1);
-			stream << "=0";
+			if (!PA.getConstantOffsetForPointer(&G))
+			{
+				stream << ';' << NewLine;
+				stream << "var " << getName(&G, 1);
+				stream << "=0";
+			}
 		}
 		else
 		{
@@ -6297,7 +6316,7 @@ void CheerpWriter::compileCheckMemberExists(const Value* p, bool needsOffset)
 	stream << "checkMemberExists(";
 	compileCompleteObject(gep_inst->getOperand(0), indices.front());
 
-	compileAccessToElement(basePointedType, makeArrayRef(std::next(indices.begin()), std::prev(indices.end())), false);
+	compileAccessToElement(basePointedType, makeArrayRef(std::next(indices.begin()), std::prev(indices.end())), true);
 	stream << ", ";
 	const Value* lastOperand = gep_inst->getOperand(gep_inst->getNumOperands() - 1);
 
