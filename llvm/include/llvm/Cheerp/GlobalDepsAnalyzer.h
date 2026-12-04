@@ -49,9 +49,11 @@ class GlobalDepsAnalyzer
 	friend GlobalDepsAnalyzerWrapper;
 public:
 	/**
-	 * Select how to deal with math functions which are provided natively by JS or Wasm
+	 * Select how to deal with math functions which are provided natively by JS or Wasm.
+	 * WASM_BUILTINS imports the JS Math functions that have no Wasm instruction.
+	 * WASM_ONLY_BUILTINS uses Wasm instructions only, for output that runs without JS.
 	 */
-	enum MATH_MODE { NO_BUILTINS = 0, JS_BUILTINS, WASM_BUILTINS };
+	enum MATH_MODE { NO_BUILTINS = 0, JS_BUILTINS, WASM_BUILTINS, WASM_ONLY_BUILTINS };
 	typedef llvm::SmallVector<const llvm::Use *, 8> SubExprVec;
 	typedef std::unordered_multimap< const llvm::GlobalVariable *, SubExprVec > FixupMap;
 

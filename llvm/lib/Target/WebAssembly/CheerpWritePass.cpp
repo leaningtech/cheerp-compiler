@@ -200,8 +200,7 @@ bool CheerpWritePass::runOnModule(Module& M)
   if (NoNativeJavaScriptMath)
     mathMode = cheerp::GlobalDepsAnalyzer::NO_BUILTINS;
   else if(isWasmTarget && LinearOutput != AsmJs)
-
-    mathMode = cheerp::GlobalDepsAnalyzer::WASM_BUILTINS;
+    mathMode = isWasmOnly ? cheerp::GlobalDepsAnalyzer::WASM_ONLY_BUILTINS : cheerp::GlobalDepsAnalyzer::WASM_BUILTINS;
   else
     mathMode = cheerp::GlobalDepsAnalyzer::JS_BUILTINS;
 
