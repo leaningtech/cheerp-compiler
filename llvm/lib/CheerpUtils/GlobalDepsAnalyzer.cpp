@@ -287,7 +287,7 @@ bool GlobalDepsAnalyzer::runOnModule( llvm::Module & module )
 						if (!llcPass)
 							continue;
 
-						if (mathMode == WASM_BUILTINS)
+						if (mathMode == WASM_BUILTINS || mathMode == WASM_ONLY_BUILTINS)
 							continue;
 
 						Type* t = ci->getType();
@@ -318,7 +318,7 @@ bool GlobalDepsAnalyzer::runOnModule( llvm::Module & module )
 						if (!llcPass)
 							continue;
 
-						if (mathMode == WASM_BUILTINS)
+						if (mathMode == WASM_BUILTINS || mathMode == WASM_ONLY_BUILTINS)
 							continue;
 
 						Type* t = ci->getType();
@@ -701,10 +701,13 @@ bool GlobalDepsAnalyzer::runOnModule( llvm::Module & module )
 							llvm_unreachable("Unsupported builtin can not be lowered\n");
 						}
 
-						if (mathMode != NO_BUILTINS)
+						if (mathMode == JS_BUILTINS || mathMode == WASM_BUILTINS)
 							continue;
 
 						if (builtin == TypedBuiltinInstr::NONE)
+							continue;
+
+						if (mathMode == WASM_ONLY_BUILTINS && TypedBuiltinInstr::isValidWasmMathBuiltin(builtin))
 							continue;
 
 						if (TypedBuiltinInstr::isAlwaysExactNatively(builtin))
@@ -726,7 +729,7 @@ bool GlobalDepsAnalyzer::runOnModule( llvm::Module & module )
 	DenseSet<const Function*> droppedMathBuiltins;
 
 	// Drop the code for math functions that will be replaced by builtins
-	if (mathMode != NO_BUILTINS && llcPass)
+	if ((mathMode == JS_BUILTINS || mathMode == WASM_BUILTINS) && llcPass)
 	{
 		for (Function& F : module.getFunctionList())
 		{
@@ -935,7 +938,7 @@ bool GlobalDepsAnalyzer::runOnModule( llvm::Module & module )
 		llvm::report_fatal_error("Strict linking enabled and undefined symbols found", false);
 
 	// Detect all used math builtins
-	if (mathMode != NO_BUILTINS && llcPass)
+	if ((mathMode == JS_BUILTINS || mathMode == WASM_BUILTINS) && llcPass)
 	{
 		// We have already dropped all unused functions, so we can simply check if these exists
 		for(const Function& F: module)
