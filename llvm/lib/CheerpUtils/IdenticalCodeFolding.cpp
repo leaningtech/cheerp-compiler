@@ -86,6 +86,16 @@ uint64_t IdenticalCodeFolding::hashFunction(llvm::Function& F)
 	return hash.getHash();
 }
 
+// Returns true if the attribute sets are the same, except for the alignment and the dereferenceable size.
+// NOTE: The function that replaces the other one keeps the lowest of each, see mergeTwoFunctions
+static bool equivalentAttributes(LLVMContext& Ctx, AttributeSet A, AttributeSet B)
+{
+	AttributeMask ignored;
+	ignored.addAttribute(Attribute::Alignment);
+	ignored.addAttribute(Attribute::Dereferenceable);
+	return A.removeAttributes(Ctx, ignored) == B.removeAttributes(Ctx, ignored);
+}
+
 bool IdenticalCodeFolding::equivalentFunction(const llvm::Function* A, const llvm::Function* B)
 {
 #if DEBUG_VERBOSE
@@ -120,10 +130,10 @@ bool IdenticalCodeFolding::equivalentFunction(const llvm::Function* A, const llv
 	// The callers of a folded function are bound by the attributes of the function that replaces it.
 	const AttributeList attrsA = A->getAttributes();
 	const AttributeList attrsB = B->getAttributes();
-	if (attrsA.getRetAttrs() != attrsB.getRetAttrs())
+	if (!equivalentAttributes(A->getContext(), attrsA.getRetAttrs(), attrsB.getRetAttrs()))
 		return false;
 	for (unsigned i = 0; i < A->arg_size(); i++) {
-		if (attrsA.getParamAttrs(i) != attrsB.getParamAttrs(i))
+		if (!equivalentAttributes(A->getContext(), attrsA.getParamAttrs(i), attrsB.getParamAttrs(i)))
 			return false;
 	}
 
@@ -1081,6 +1091,26 @@ bool IdenticalCodeFolding::runOnModule(llvm::Module& module)
 // Merge two equivalent functions. Upon completion, function F is deleted.
 void IdenticalCodeFolding::mergeTwoFunctions(Function *F, Function *G) {
 	LLVM_DEBUG(dbgs() << "replace " << F->getName() << " with " << G->getName() << '\n');
+
+	// NOTE: Different align and dereferenceable attributes are considered compatible, see equivalentAttributes.
+	//       G must keep the lowest of each to be sound for the callers of F.
+	LLVMContext& Ctx = G->getContext();
+	AttributeList FAttrs = F->getAttributes();
+	AttributeList GAttrs = G->getAttributes();
+	for (unsigned index : GAttrs.indexes()) {
+		AttributeSet FSet = FAttrs.getAttributes(index);
+		AttributeSet GSet = GAttrs.getAttributes(index);
+		MaybeAlign FAlign = FSet.getAlignment();
+		MaybeAlign GAlign = GSet.getAlignment();
+		GAttrs = GAttrs.removeAttributeAtIndex(Ctx, index, Attribute::Alignment);
+		if (FAlign && GAlign)
+			GAttrs = GAttrs.addAttributeAtIndex(Ctx, index, Attribute::getWithAlignment(Ctx, std::min(*FAlign, *GAlign)));
+		uint64_t bytes = std::min(FSet.getDereferenceableBytes(), GSet.getDereferenceableBytes());
+		GAttrs = GAttrs.removeAttributeAtIndex(Ctx, index, Attribute::Dereferenceable);
+		if (bytes)
+			GAttrs = GAttrs.addAttributeAtIndex(Ctx, index, Attribute::getWithDereferenceableBytes(Ctx, bytes));
+	}
+	G->setAttributes(GAttrs);
 
 	// Replace F with G is all uses, special case direct call and then do a bulk replace for the rest
 	SmallVector<CallBase*, 4> directCalls;
