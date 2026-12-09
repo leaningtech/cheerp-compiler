@@ -116,6 +116,17 @@ bool IdenticalCodeFolding::equivalentFunction(const llvm::Function* A, const llv
 			return false;
 	}
 
+	// Do not fold functions that have different return or parameter attributes.
+	// The callers of a folded function are bound by the attributes of the function that replaces it.
+	const AttributeList attrsA = A->getAttributes();
+	const AttributeList attrsB = B->getAttributes();
+	if (attrsA.getRetAttrs() != attrsB.getRetAttrs())
+		return false;
+	for (unsigned i = 0; i < A->arg_size(); i++) {
+		if (attrsA.getParamAttrs(i) != attrsB.getParamAttrs(i))
+			return false;
+	}
+
 	// Do not fold functions that return different pointer types and are
 	// exported from asmjs.
 	// We need the correct return type to properly convert RAW pointers to REGULAR.
