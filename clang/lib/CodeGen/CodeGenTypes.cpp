@@ -22,6 +22,7 @@
 #include "clang/AST/Expr.h"
 #include "clang/AST/RecordLayout.h"
 #include "clang/CodeGen/CGFunctionInfo.h"
+#include "llvm/Cheerp/Utility.h"
 #include "llvm/IR/DataLayout.h"
 #include "llvm/IR/DerivedTypes.h"
 #include "llvm/IR/Module.h"
@@ -275,7 +276,8 @@ void CodeGenTypes::UpdateCompletedType(const TagDecl *TD) {
   // from the enum to be recomputed.
   if (const EnumDecl *ED = dyn_cast<EnumDecl>(TD)) {
     // Only flush the cache if we've actually already converted this type.
-    if (TypeCache.count(ED->getTypeForDecl())) {
+    if (TypeCache.count(std::make_pair(ED->getTypeForDecl(), /*asmjs*/true)) ||
+        TypeCache.count(std::make_pair(ED->getTypeForDecl(), /*asmjs*/false))) {
       // Okay, we formed some types based on this.  We speculated that the enum
       // would be lowered to i32, so we only need to flush the cache if this
       // didn't happen.
@@ -436,6 +438,7 @@ llvm::Type *CodeGenTypes::ConvertFunctionTypeInternal(QualType QFT) {
 
 /// ConvertType - Convert the specified type to its LLVM form.
 llvm::Type *CodeGenTypes::ConvertType(QualType T) {
+  const bool asmjs = isAsmJS();
   T = Context.getCanonicalType(T);
 
   const Type *Ty = T.getTypePtr();
@@ -468,15 +471,16 @@ llvm::Type *CodeGenTypes::ConvertType(QualType T) {
       Ty->isBuiltinType() ||
       (noRecordsBeingLaidOut() && FunctionsBeingProcessed.empty());
   if (ShouldUseCache) {
-    llvm::DenseMap<const Type *, llvm::Type *>::iterator TCI =
-        TypeCache.find(Ty);
+    auto TCI =
+        TypeCache.find({Ty, asmjs});
     if (TCI != TypeCache.end())
       CachedType = TCI->second;
       // With expensive checks, check that the type we compute matches the
       // cached type.
 #ifndef EXPENSIVE_CHECKS
-    if (CachedType)
+    if (CachedType) {
       return CachedType;
+    }
 #endif
   }
 
@@ -577,10 +581,16 @@ llvm::Type *CodeGenTypes::ConvertType(QualType T) {
                                     /* UseNativeHalf = */ false);
       break;
 
-    case BuiltinType::NullPtr:
+    case BuiltinType::NullPtr: {
       // Model std::nullptr_t as i8*
-      ResultType = llvm::Type::getInt8PtrTy(getLLVMContext());
+      unsigned AS = 0;
+      // CHEERP: NOTE: std::nullptr_t has one type for both sections, and a
+      // null pointer converts to any address space
+      if (Context.getLangOpts().Cheerp)
+        AS = cheerp::getCheerpDefaultDataAS(Context.getTargetInfo().getTriple());
+      ResultType = llvm::Type::getInt8PtrTy(getLLVMContext(), AS);
       break;
+    }
 
     case BuiltinType::UInt128:
     case BuiltinType::Int128:
@@ -699,8 +709,7 @@ llvm::Type *CodeGenTypes::ConvertType(QualType T) {
     llvm::Type *elts[] = {
       EltTy, EltTy
     };
-    bool asmjs = CGM.getTriple().isCheerpWasm();
-    ResultType = llvm::StructType::create(llvm::makeArrayRef(elts), OS.str(), false, nullptr, false, asmjs);
+    ResultType = llvm::StructType::create(llvm::makeArrayRef(elts), OS.str(), false, nullptr);
     break;
   }
   case Type::LValueReference:
@@ -712,7 +721,7 @@ llvm::Type *CodeGenTypes::ConvertType(QualType T) {
       assert(cast<llvm::StructType>(PointeeType)->isOpaque());
       PointeeType = ConvertPointeeFunctionType(ETy);
     }
-    unsigned AS = Context.getTargetAddressSpace(ETy);
+    unsigned AS = Context.getCheerpTypeTargetAddressSpace(ETy, asmjs);
     ResultType = llvm::PointerType::get(PointeeType, AS);
     break;
   }
@@ -727,8 +736,7 @@ llvm::Type *CodeGenTypes::ConvertType(QualType T) {
       PointeeType = ConvertPointeeFunctionType(ETy);
     }
 
-    unsigned AS = Context.getTargetAddressSpace(ETy);
-
+    unsigned AS = Context.getCheerpTypeTargetAddressSpace(ETy, asmjs);
     ResultType = llvm::PointerType::get(PointeeType, AS);
     break;
   }
@@ -838,7 +846,9 @@ llvm::Type *CodeGenTypes::ConvertType(QualType T) {
     // pointers, it is important to pass the pointee AST address space when
     // calling getTargetAddressSpace(), to ensure that we get the LLVM IR
     // address space for data pointers and not function pointers.
-    unsigned AS = Context.getTargetAddressSpace(FTy.getAddressSpace());
+    unsigned AS = Context.getTargetAddressSpace(FTy.getAddressSpace());;
+    if (CGM.getLangOpts().Cheerp)
+      AS = Context.getCheerpTypeTargetAddressSpace(FTy, asmjs);
     ResultType = llvm::PointerType::get(PointeeType, AS);
     break;
   }
@@ -891,7 +901,7 @@ llvm::Type *CodeGenTypes::ConvertType(QualType T) {
          "Cached type doesn't match computed type");
 
   if (ShouldUseCache)
-    TypeCache[Ty] = ResultType;
+    TypeCache[std::make_pair(Ty, asmjs)] = ResultType;
   return ResultType;
 }
 

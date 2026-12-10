@@ -12,6 +12,7 @@
 
 #include "llvm/Transforms/Utils/ModuleUtils.h"
 #include "llvm/Analysis/VectorUtils.h"
+#include "llvm/Cheerp/AddressSpaces.h"
 #include "llvm/IR/DerivedTypes.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/IRBuilder.h"
@@ -127,10 +128,10 @@ llvm::declareSanitizerInitFunction(Module &M, StringRef InitName,
 }
 
 Function *llvm::createSanitizerCtor(Module &M, StringRef CtorName) {
+  unsigned AS = M.getDataLayout().isByteAddressable()? M.getDataLayout().getProgramAddressSpace() : unsigned(cheerp::CheerpAS::Wasm);
   Function *Ctor = Function::createWithDefaultAttr(
       FunctionType::get(Type::getVoidTy(M.getContext()), false),
-      GlobalValue::InternalLinkage, M.getDataLayout().getProgramAddressSpace(),
-      CtorName, &M);
+      GlobalValue::InternalLinkage, AS, CtorName, &M);
   Ctor->addFnAttr(Attribute::NoUnwind);
   BasicBlock *CtorBB = BasicBlock::Create(M.getContext(), "", Ctor);
   ReturnInst::Create(M.getContext(), CtorBB);
@@ -152,10 +153,16 @@ std::pair<Function *, FunctionCallee> llvm::createSanitizerCtorAndInitFunctions(
   IRBuilder<> IRB(Ctor->getEntryBlock().getTerminator());
   IRB.CreateCall(InitFunction, InitArgs);
   if (!VersionCheckName.empty()) {
-    FunctionCallee VersionCheckFunction = M.getOrInsertFunction(
-        VersionCheckName, FunctionType::get(IRB.getVoidTy(), {}, false),
-        AttributeList());
-    IRB.CreateCall(VersionCheckFunction, {});
+    // CHEERP: NOTE: the function is in the address space of the constructor
+    // that calls it, which is not always the program address space
+    FunctionType *VersionCheckTy =
+        FunctionType::get(IRB.getVoidTy(), {}, false);
+    Function *VersionCheckFunction = M.getFunction(VersionCheckName);
+    if (!VersionCheckFunction)
+      VersionCheckFunction =
+          Function::Create(VersionCheckTy, GlobalValue::ExternalLinkage,
+                           Ctor->getAddressSpace(), VersionCheckName, &M);
+    IRB.CreateCall(VersionCheckTy, VersionCheckFunction, {});
   }
   return std::make_pair(Ctor, InitFunction);
 }

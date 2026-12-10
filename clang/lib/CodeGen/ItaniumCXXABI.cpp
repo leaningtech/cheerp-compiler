@@ -29,6 +29,7 @@
 #include "clang/AST/StmtCXX.h"
 #include "clang/AST/Type.h"
 #include "clang/CodeGen/ConstantInitBuilder.h"
+#include "llvm/Cheerp/AddressSpaces.h"
 #include "llvm/Cheerp/Utility.h"
 #include "llvm/IR/DataLayout.h"
 #include "llvm/IR/GlobalValue.h"
@@ -50,9 +51,11 @@ class ItaniumCXXABI : public CodeGen::CGCXXABI {
   llvm::StructType* GetMemberPtrTy(bool asmjs) {
     if (MemberPtrTyCache[asmjs])
       return MemberPtrTyCache[asmjs];
-    llvm::Type* elementType = CGM.getTarget().isByteAddressable()?
-                              (llvm::Type*)CGM.PtrDiffTy:
-                              (llvm::Type*)llvm::FunctionType::get(CGM.Int32Ty, true)->getPointerTo();
+    llvm::Type* elementType = CGM.PtrDiffTy;
+    if (CGM.getLangOpts().Cheerp) {
+        unsigned AS = cheerp::getCheerpFunctionASForSection(asmjs);
+        elementType = llvm::FunctionType::get(CGM.Int32Ty, true)->getPointerTo(AS);
+    }
     SmallVector<llvm::Type*, 2> Tys { elementType, CGM.PtrDiffTy };
     StringRef name = asmjs ? "memberptr.asmjs" : "memberptr";
     MemberPtrTyCache[asmjs] = llvm::StructType::create(Tys, name, false, nullptr, false, asmjs);
@@ -618,7 +621,7 @@ CGCallee ItaniumCXXABI::EmitLoadOfMemberFunctionPointer(
     Adj = Builder.CreateAShr(Adj, ptrdiff_1, "memptr.adj.shifted");
 
   llvm::Value *This = ThisAddr.getPointer();
-  if (CGF.getTarget().isByteAddressable()) {
+  if (!CGF.getLangOpts().Cheerp) {
     // Apply the adjustment and cast back to the original struct type
     // for consistency.
     llvm::Value *Ptr = Builder.CreateBitCast(This, Builder.getInt8PtrTy());
@@ -652,8 +655,11 @@ CGCallee ItaniumCXXABI::EmitLoadOfMemberFunctionPointer(
   // Load the function pointer.
   llvm::Value *FnAsInt = Builder.CreateExtractValue(MemFnPtr, 0, "memptr.ptr");
   
-  if (!CGF.getTarget().isByteAddressable()) {
-    return CGCallee(FPT, Builder.CreateBitCast(FnAsInt, FTy->getPointerTo(), "memptr.nonvirtualfn"));
+  if (CGF.getLangOpts().Cheerp) {
+    // NOTE: we are assuming that a wasm class can only have member pointers to wasm functions
+    bool asmjs = MPT->getClass()->getAsTagDecl()->hasAttr<AsmJSAttr>();
+    unsigned AS = cheerp::getCheerpFunctionASForSection(asmjs);
+    return CGCallee(FPT, Builder.CreateBitCast(FnAsInt, FTy->getPointerTo(AS), "memptr.nonvirtualfn"));
   }
 
   // If the LSB in the function pointer is 1, the function pointer points to
@@ -1011,10 +1017,12 @@ ItaniumCXXABI::EmitNullMemberPointer(const MemberPointerType *MPT) {
     return llvm::ConstantInt::get(CGM.PtrDiffTy, -1ULL, /*isSigned=*/true);
 
   llvm::Constant *Zero = llvm::ConstantInt::get(CGM.PtrDiffTy, 0);
-  llvm::Constant *Zero2 = CGM.getTarget().isByteAddressable()?
-                          (llvm::Constant*)llvm::ConstantInt::get(CGM.PtrDiffTy, 0):
-                          (llvm::Constant*)llvm::ConstantPointerNull::get(
-					llvm::FunctionType::get(CGM.Int32Ty, true)->getPointerTo());
+  llvm::Constant *Zero2 = Zero;
+  if (CGM.getLangOpts().Cheerp) {
+    bool asmjs = MPT->getClass()->getAsTagDecl()->hasAttr<AsmJSAttr>();
+    unsigned AS = cheerp::getCheerpFunctionASForSection(asmjs);
+    Zero2 = llvm::ConstantPointerNull::get(llvm::FunctionType::get(CGM.Int32Ty, true)->getPointerTo(AS));
+  }
   llvm::Constant *Values[2] = { Zero2, Zero };
   bool asmjs = MPT->getClass()->getAsCXXRecordDecl()->hasAttr<AsmJSAttr>();
   return llvm::ConstantStruct::get(GetMemberPtrTy(asmjs), Values);
@@ -1045,7 +1053,7 @@ llvm::Constant *ItaniumCXXABI::BuildMemberPointer(const CXXMethodDecl *MD,
 
   bool asmjs = MD->getParent()->hasAttr<AsmJSAttr>();
 
-  if (!CGM.getTarget().isByteAddressable()) {
+  if (CGM.getLangOpts().Cheerp) {
     // We handle pointers to both virtual and not virtual members in the same way, using a thunk
     GlobalDecl GD(MD, true);
     ThunkInfo TI;
@@ -1060,7 +1068,8 @@ llvm::Constant *ItaniumCXXABI::BuildMemberPointer(const CXXMethodDecl *MD,
     llvm::Type *ThunkVTableTy = CGM.getTypes().GetFunctionTypeForVTable(GD);
     llvm::Constant *Thunk = CGM.GetAddrOfThunk(Name, ThunkVTableTy, GD);
     CGM.addDeferredDeclToEmit(GD);
-    MemPtr[0] = llvm::ConstantExpr::getBitCast(Thunk, llvm::FunctionType::get(CGM.Int32Ty, true)->getPointerTo());
+    unsigned AS = cheerp::getCheerpFunctionASForSection(asmjs);
+    MemPtr[0] = llvm::ConstantExpr::getBitCast(Thunk, llvm::FunctionType::get(CGM.Int32Ty, true)->getPointerTo(AS));
     MemPtr[1] = llvm::ConstantInt::get(CGM.PtrDiffTy, ThisAdjustment.getQuantity());
     return llvm::ConstantStruct::get(GetMemberPtrTy(asmjs), MemPtr);
   }
@@ -1287,15 +1296,16 @@ void ItaniumCXXABI::emitVirtualObjectDelete(CodeGenFunction &CGF,
         cast<CXXRecordDecl>(ElementType->castAs<RecordType>()->getDecl());
     llvm::Value *CompletePtr;
 
-    if (!CGM.getTarget().isByteAddressable()) {
+    if (CGM.getLangOpts().Cheerp) {
       bool asmjs = ClassDecl->hasAttr<AsmJSAttr>();
       llvm::Value *Offset;
 
       if (asmjs) {
         llvm::Type *VTableType =
             CGM.getTypes().GetSecondaryVTableType(ClassDecl);
+        unsigned AS = unsigned(cheerp::CheerpAS::Wasm);
         Address VTable = Address(
-            CGF.GetVTablePtr(Ptr, VTableType->getPointerTo(), ClassDecl),
+            CGF.GetVTablePtr(Ptr, VTableType->getPointerTo(AS), ClassDecl),
             VTableType, Ptr.getAlignment());
         Address Tmp = CGF.Builder.CreateStructGEP(VTable, 0);
         Offset = CGF.Builder.CreateLoad(Tmp, "complete-offset.ptr");
@@ -1303,7 +1313,7 @@ void ItaniumCXXABI::emitVirtualObjectDelete(CodeGenFunction &CGF,
         Offset = llvm::ConstantInt::get(CGM.Int32Ty, 0);
       }
 
-      CompletePtr = CGF.GenerateVirtualcast(Ptr, CGF.Int8PtrTy, Offset);
+      CompletePtr = CGF.GenerateVirtualcast(Ptr, CGF.getVoidPtrTy(asmjs), Offset);
     } else {
       // Grab the vtable pointer as an intptr_t*.
       llvm::Value *VTable =
@@ -1359,15 +1369,32 @@ static llvm::FunctionCallee getAllocateExceptionFn(CodeGenModule &CGM) {
   return CGM.CreateRuntimeFunction(FTy, "__cxa_allocate_exception");
 }
 
+// CHEERP: Whether the exception runtime of the wasm section handles an
+// exception of this type.
+// NOTE: a record is handled by the runtime of its own section, so that the
+// object and its destructor are passed in their own address spaces. Any other
+// type by the runtime of the section that throws or catches it
+static bool isExceptionHandledInWasm(CodeGenFunction &CGF, QualType Ty) {
+  if (const RecordType *RT = Ty->getAs<RecordType>())
+    return RT->getDecl()->hasAttr<AsmJSAttr>();
+  return CGF.isAsmJSContext();
+}
+
 static llvm::FunctionCallee getThrowFn(CodeGenModule &CGM, bool asmjs) {
   // void __cxa_throw(void *thrown_exception, std::type_info *tinfo,
   //                  void (*dest) (void *));
 
-  llvm::Type *Args[3] = { CGM.Int8PtrTy, CGM.Int8PtrTy, CGM.Int8PtrTy };
+  // CHEERP: NOTE: the type info is in the default address space of the target,
+  // whatever the section of the function that throws
+  llvm::Type *Args[3] = { CGM.getVoidPtrTy(asmjs), CGM.Int8PtrTy, CGM.getVoidPtrTy(asmjs, true /*forFunc*/) };
   llvm::FunctionType *FTy =
     llvm::FunctionType::get(CGM.VoidTy, Args, /*isVarArg=*/false);
 
-  return CGM.CreateRuntimeFunction(FTy, asmjs ? "__cxa_throw_wasm" : "__cxa_throw");
+  unsigned FnAS = CGM.getLangOpts().Cheerp
+                      ? Args[2]->getPointerAddressSpace()
+                      : CGM.getDataLayout().getProgramAddressSpace();
+  return CGM.CreateRuntimeFunction(FTy, asmjs ? "__cxa_throw_wasm" : "__cxa_throw",
+                                   llvm::AttributeList(), false, false, FnAS);
 }
 
 static llvm::Function* getExceptionDestructorThunk(CodeGenModule& CGM, llvm::Constant* DestC, bool asmjs) {
@@ -1378,13 +1405,15 @@ static llvm::Function* getExceptionDestructorThunk(CodeGenModule& CGM, llvm::Con
   }
   StringRef DestName = Dest->getName();
   auto ThunkName = llvm::Twine("_ExThunk_",DestName).str();
-  llvm::FunctionType* Ty = llvm::FunctionType::get(CGM.VoidTy, CGM.VoidPtrTy, false);
+  llvm::FunctionType* Ty = llvm::FunctionType::get(CGM.VoidTy, CGM.getVoidPtrTy(asmjs), false);
   llvm::Function* Thunk = CGM.getModule().getFunction(ThunkName);
   if (Thunk) {
     assert(!Thunk->empty());
     return Thunk;
   }
-  Thunk = llvm::Function::Create(Ty, llvm::Function::LinkOnceODRLinkage, ThunkName, &CGM.getModule());
+  unsigned AS = cheerp::getCheerpFunctionASForSection(asmjs);
+
+  Thunk = llvm::Function::Create(Ty, llvm::Function::LinkOnceODRLinkage, AS, ThunkName, &CGM.getModule());
   if (asmjs)
 	Thunk->setSection("asmjs");
   llvm::BasicBlock* Entry = llvm::BasicBlock::Create(CGM.getLLVMContext(), "entry", Thunk);
@@ -1401,12 +1430,12 @@ void ItaniumCXXABI::emitThrow(CodeGenFunction &CGF, const CXXThrowExpr *E) {
   llvm::Type *SizeTy = CGF.ConvertType(getContext().getSizeType());
   uint64_t TypeSize = getContext().getTypeSizeInChars(ThrowType).getQuantity();
 
+  bool asmjs = isExceptionHandledInWasm(CGF, ThrowType);
   llvm::Type* elemTy = nullptr;
-
-  if (!CGM.getTarget().isByteAddressable()) {
+  if (CGM.getLangOpts().Cheerp) {
     elemTy = CGM.getTypes().ConvertType(ThrowType);
     if(elemTy->isPointerTy())
-      elemTy = CGM.VoidPtrTy;
+      elemTy = CGM.getVoidPtrTy(asmjs);
   }
 
   llvm::CallInst* ExceptionPtr = nullptr;
@@ -1432,7 +1461,8 @@ void ItaniumCXXABI::emitThrow(CodeGenFunction &CGF, const CXXThrowExpr *E) {
 
       origFunc = cast<llvm::Constant>(CGF.CGM.CreateRuntimeFunction(MallocTy, "malloc").getCallee());
     }
-    ExceptionPtr = cheerp::createCheerpAllocate(CGF.Builder, origFunc, elemTy, Size);
+    unsigned AS = cheerp::getCheerpDataASForSection(asmjs);
+    ExceptionPtr = cheerp::createCheerpAllocate(CGF.Builder, origFunc, elemTy, Size, AS);
   } else {
     llvm::FunctionCallee AllocExceptionFn = getAllocateExceptionFn(CGM);
     ExceptionPtr = CGF.EmitNounwindRuntimeCall(
@@ -1440,11 +1470,11 @@ void ItaniumCXXABI::emitThrow(CodeGenFunction &CGF, const CXXThrowExpr *E) {
 
   }
   CharUnits ExnAlign = CGF.getContext().getExnObjectAlignment();
-  if(!CGM.getTarget().isByteAddressable() && ThrowType->isPointerType())
-    CGF.EmitTypedPtrExprToExn(E->getSubExpr(), Address(ExceptionPtr, CGM.Int8PtrTy, ExnAlign));
+  if(CGM.getLangOpts().Cheerp && ThrowType->isPointerType())
+    CGF.EmitTypedPtrExprToExn(E->getSubExpr(), Address(ExceptionPtr, CGM.getVoidPtrTy(asmjs), ExnAlign));
   else
     CGF.EmitAnyExprToExn(
-      E->getSubExpr(), Address(ExceptionPtr, CGM.getTarget().isByteAddressable() ? CGM.Int8Ty : CGM.getTypes().ConvertType(ThrowType), ExnAlign));
+      E->getSubExpr(), Address(ExceptionPtr, CGM.getLangOpts().Cheerp ? CGM.getTypes().ConvertType(ThrowType) : CGM.Int8Ty , ExnAlign));
 
   // Now throw the exception.
   llvm::Value *TypeInfo = CGM.GetAddrOfRTTIDescriptor(ThrowType,
@@ -1459,20 +1489,21 @@ void ItaniumCXXABI::emitThrow(CodeGenFunction &CGF, const CXXThrowExpr *E) {
       CXXDestructorDecl *DtorD = Record->getDestructor();
       Dtor = CGM.getAddrOfCXXStructor(GlobalDecl(DtorD, Dtor_Complete));
       // CHEERP: We need to use a thunk that takes a void* and casts to the correct type
-      if(!CGM.getTarget().isByteAddressable()) {
+      if(CGM.getLangOpts().Cheerp) {
         bool asmjs = DtorD->hasAttr<AsmJSAttr>();
         Dtor = getExceptionDestructorThunk(CGM, Dtor, asmjs);
       }
-      Dtor = llvm::ConstantExpr::getBitCast(Dtor, CGM.Int8PtrTy);
+      Dtor = llvm::ConstantExpr::getBitCast(Dtor, CGM.getVoidPtrTy(asmjs, /*forFunc=*/true));
     }
   }
-  if (!Dtor) Dtor = llvm::Constant::getNullValue(CGM.Int8PtrTy);
+  if (!Dtor) Dtor = llvm::Constant::getNullValue(CGM.getVoidPtrTy(asmjs, /*forFunc=*/true));
 
   TypeInfo = CGF.Builder.CreateBitCast(TypeInfo, CGM.Int8PtrTy);
 
-  llvm::Value* ExPtr = CGF.Builder.CreateBitCast(ExceptionPtr, CGM.Int8PtrTy);
+  llvm::Value* ExPtr = CGM.getLangOpts().Cheerp
+      ? CGF.EmitCheerpAddrSpaceConversion(ExceptionPtr, CGM.getVoidPtrTy(asmjs), CGM.Int8Ty, E->getExprLoc())
+      : CGF.Builder.CreateBitCast(ExceptionPtr, CGM.getVoidPtrTy(asmjs));
   llvm::Value *args[] = { ExPtr, TypeInfo, Dtor };
-  bool asmjs = CGF.isAsmJSContext();
   CGF.EmitNoreturnRuntimeCallOrInvoke(getThrowFn(CGM, asmjs), args);
 }
 
@@ -1487,17 +1518,22 @@ static llvm::FunctionCallee getItaniumDynamicCastFn(CodeGenFunction &CGF, bool a
   //                      const abi::__class_type_info *dst,
   //                      std::ptrdiff_t src2dst_offset);
 
-  llvm::Type *Int8PtrTy = CGF.Int8PtrTy;
+  llvm::Type *Int8PtrTy = CGF.getVoidPtrTy(asmjs);
   llvm::Type *PtrDiffTy =
     CGF.ConvertType(CGF.getContext().getPointerDiffType());
 
   llvm::FunctionType *FTy = NULL;
   llvm::StringRef FName;
-  if(!CGF.getTarget().isByteAddressable()) {
-    llvm::Type* classTypeInfoPtr = CGF.getTypes().GetTypeInfoType()->getPointerTo();
-    llvm::Type *Args[5] = { PtrDiffTy, CGF.getTypes().GetVTableBaseType(asmjs)->getPointerTo(), classTypeInfoPtr, classTypeInfoPtr, PtrDiffTy };
+  unsigned AS = 0;
+  if(CGF.getLangOpts().Cheerp) {
+    unsigned TinfoAS = CGF.DefaultAS;
+    unsigned VtableAS = cheerp::getCheerpDataASForSection(asmjs);
+
+    llvm::Type* classTypeInfoPtr = CGF.getTypes().GetTypeInfoType()->getPointerTo(TinfoAS);
+    llvm::Type *Args[5] = { PtrDiffTy, CGF.getTypes().GetVTableBaseType(asmjs)->getPointerTo(VtableAS), classTypeInfoPtr, classTypeInfoPtr, PtrDiffTy };
     FTy = llvm::FunctionType::get(PtrDiffTy, Args, false);
     FName = asmjs? "__dynamic_cast_asmjs" : "__dynamic_cast_genericjs";
+    AS = cheerp::getCheerpFunctionASForSection(asmjs);
   } else {
     llvm::Type *Args[4] = { Int8PtrTy, Int8PtrTy, Int8PtrTy, PtrDiffTy };
     FTy = llvm::FunctionType::get(Int8PtrTy, Args, false);
@@ -1511,7 +1547,7 @@ static llvm::FunctionCallee getItaniumDynamicCastFn(CodeGenFunction &CGF, bool a
   llvm::AttributeList Attrs = llvm::AttributeList::get(
       CGF.getLLVMContext(), llvm::AttributeList::FunctionIndex, FuncAttrs);
 
-  return CGF.CGM.CreateRuntimeFunction(FTy, FName, Attrs);
+  return CGF.CGM.CreateRuntimeFunction(FTy, FName, Attrs, false, false, AS);
 }
 
 static llvm::FunctionCallee getBadCastFn(CodeGenFunction &CGF) {
@@ -1604,6 +1640,7 @@ llvm::Value *ItaniumCXXABI::EmitTypeid(CodeGenFunction &CGF,
   }
 
   if (CGM.getItaniumVTableContext().isRelativeLayout()) {
+    assert(!CGM.getLangOpts().Cheerp);
     // Load the type info.
     Value = CGF.Builder.CreateBitCast(Value, CGM.Int8PtrTy);
     Value = CGF.Builder.CreateCall(
@@ -1612,15 +1649,16 @@ llvm::Value *ItaniumCXXABI::EmitTypeid(CodeGenFunction &CGF,
 
     // Setup to dereference again since this is a proxy we accessed.
     Value = CGF.Builder.CreateBitCast(Value, StdTypeInfoPtrTy->getPointerTo());
-  } else if(CGF.getTarget().isByteAddressable()) {
+  } else if(!CGF.getLangOpts().Cheerp) {
     // Load the type info.
     Value =
         CGF.Builder.CreateConstInBoundsGEP1_64(StdTypeInfoPtrTy, Value, -1ULL);
   } else {
+    bool asmjs = SrcRecordTy->getAsCXXRecordDecl()->hasAttr<AsmJSAttr>();
+    unsigned AS = cheerp::getCheerpDataASForSection(asmjs);
     llvm::Type* VTablePointedType = CGM.getTypes().GetPrimaryVTableType(ClassDecl);
-    llvm::Type* VTableType = VTablePointedType->getPointerTo();
+    llvm::Type* VTableType = VTablePointedType->getPointerTo(AS);
     Value = CGF.GetVTablePtr(ThisPtr, VTableType, ClassDecl);
-    bool asmjs = SrcRecordTy->getAsCXXRecordDecl()->hasAttr<AsmJSAttr>(); 
     int offset = asmjs? 1 : 0;
     Value = CGF.Builder.CreateStructGEP(VTablePointedType, Value, offset);
   }
@@ -1653,16 +1691,20 @@ llvm::Value *ItaniumCXXABI::EmitDynamicCastCall(
       computeOffsetHint(CGF.getContext(), SrcDecl, DestDecl).getQuantity());
 
   llvm::Value *Value = ThisAddr.getPointer();
-  assert((SrcDecl->hasAttr<AsmJSAttr>() == SrcDecl->hasAttr<AsmJSAttr>())
+  assert((SrcDecl->hasAttr<AsmJSAttr>() == DestDecl->hasAttr<AsmJSAttr>())
       && "Cannot dynamic_cast between genericjs and asmjs types");
   bool asmjs = SrcDecl->hasAttr<AsmJSAttr>();
   assert(!(CGF.getContext().getTargetInfo().getTriple().isCheerpGenericJS() && asmjs)
       && "Cannot use dynamic_cast on asmjs types in the genericjs target");
-  llvm::Value *VTable = CGF.GetVTablePtr(ThisAddr, CGF.getTypes().GetVTableBaseType(asmjs)->getPointerTo(), SrcDecl);
+  unsigned AS = 0;
+  if (CGF.getTarget().getTriple().isCheerp()) {
+    AS = cheerp::getCheerpDataASForSection(SrcDecl->hasAttr<AsmJSAttr>());
+  }
+  llvm::Value *VTable = CGF.GetVTablePtr(ThisAddr, CGF.getTypes().GetVTableBaseType(asmjs)->getPointerTo(AS), SrcDecl);
   llvm::Value *DynCastObj = Value;
 
   // Emit the call to __dynamic_cast.
-  if(!CGF.getTarget().isByteAddressable()) {
+  if(CGF.getLangOpts().Cheerp) {
     llvm::Type* Tys[] = { DynCastObj->getType() };
     llvm::Function* intrinsic = llvm::Intrinsic::getDeclaration(&CGF.CGM.getModule(), llvm::Intrinsic::cheerp_downcast_current, Tys);
     Value = CGF.Builder.CreateCall(intrinsic, Value);
@@ -1674,7 +1716,7 @@ llvm::Value *ItaniumCXXABI::EmitDynamicCastCall(
     Value = CGF.EmitNounwindRuntimeCall(getItaniumDynamicCastFn(CGF, false), args);
   }
 
-  if(!CGF.getTarget().isByteAddressable()) {
+  if(CGF.getLangOpts().Cheerp) {
     llvm::BasicBlock *EndBB = CGF.createBasicBlock("cheerp_downcast_end");
     llvm::BasicBlock *DynamicBB = CGF.createBasicBlock("cheerp_dynamic_downcast");
     llvm::SwitchInst *SI = CGF.Builder.CreateSwitch(Value, DynamicBB);
@@ -1733,19 +1775,20 @@ llvm::Value *ItaniumCXXABI::EmitDynamicCastToVoid(CodeGenFunction &CGF,
   llvm::Type *DestLTy = CGF.ConvertType(DestTy);
   auto *ClassDecl =
       cast<CXXRecordDecl>(SrcRecordTy->castAs<RecordType>()->getDecl());
-  if (!CGM.getTarget().isByteAddressable()) {
+  if (CGM.getLangOpts().Cheerp) {
     CXXRecordDecl* SrcDecl = ClassDecl;
     bool asmjs = SrcDecl->hasAttr<AsmJSAttr>();
     llvm::Value* OffsetToTop = nullptr;
     if (asmjs) {
       llvm::Type* VTableType = CGM.getTypes().GetSecondaryVTableType(SrcDecl);
-      Address VTable = Address(CGF.GetVTablePtr(ThisAddr, VTableType->getPointerTo(), ClassDecl), VTableType, ThisAddr.getAlignment());
+      unsigned AS = unsigned(cheerp::CheerpAS::Wasm);
+      Address VTable = Address(CGF.GetVTablePtr(ThisAddr, VTableType->getPointerTo(AS), ClassDecl), VTableType, ThisAddr.getAlignment());
       Address Tmp = CGF.Builder.CreateStructGEP(VTable, 0);
       OffsetToTop = CGF.Builder.CreateLoad(Tmp, "offset.to.top");
     } else {
       OffsetToTop = llvm::ConstantInt::get(CGM.Int32Ty, 0);
     }
-    llvm::Value *Ret = CGF.GenerateVirtualcast(ThisAddr, CGM.VoidPtrTy, OffsetToTop);
+    llvm::Value *Ret = CGF.GenerateVirtualcast(ThisAddr, CGM.getVoidPtrTy(asmjs), OffsetToTop);
     return Ret;
   }
 
@@ -1794,9 +1837,11 @@ ItaniumCXXABI::GetVirtualBaseClassOffset(CodeGenFunction &CGF,
                                          Address This,
                                          const CXXRecordDecl *ClassDecl,
                                          const CXXRecordDecl *BaseClassDecl) {
-  if (!CGM.getTarget().isByteAddressable()) {
+  if (CGM.getLangOpts().Cheerp) {
     llvm::Type* VTablePointedType = CGM.getTypes().GetPrimaryVTableType(ClassDecl);
-    llvm::Type* VTableType = VTablePointedType->getPointerTo();
+    bool asmjs = ClassDecl->hasAttr<AsmJSAttr>();
+    unsigned AS = cheerp::getCheerpDataASForSection(asmjs);
+    llvm::Type* VTableType = VTablePointedType->getPointerTo(AS);
     llvm::Value *VTablePtr = CGF.GetVTablePtr(This, VTableType, ClassDecl);
     CharUnits VBaseOffsetOffset =
         CGM.getItaniumVTableContext().getVirtualBaseOffsetOffset(ClassDecl,
@@ -1891,6 +1936,13 @@ void ItaniumCXXABI::addImplicitStructorParams(CodeGenFunction &CGF,
 
     // FIXME: avoid the fake decl
     QualType T = Context.getPointerType(Context.VoidPtrTy);
+    if (CGF.getLangOpts().Cheerp) {
+      bool asmjs = MD->getParent()->hasAttr<AsmJSAttr>();
+      LangAS AS = asmjs? LangAS::cheerp_wasm : LangAS::cheerp_genericjs;
+      T = Context.getAddrSpaceQualType(Context.VoidTy, AS);
+      T = Context.getAddrSpaceQualType(Context.getPointerType(T), AS);
+      T = Context.getAddrSpaceQualType(Context.getPointerType(T), AS);
+    }
     auto *VTTDecl = ImplicitParamDecl::Create(
         Context, /*DC=*/nullptr, MD->getLocation(), &Context.Idents.get("vtt"),
         T, ImplicitParamDecl::CXXVTT);
@@ -2116,11 +2168,12 @@ llvm::Value *ItaniumCXXABI::getVTableAddressPointInStructorWithVTT(
   uint64_t VirtualPointerIndex =
       CGM.getVTables().getSecondaryVirtualPointerIndex(VTableClass, Base);
 
+  bool asmjs = VTableClass->hasAttr<AsmJSAttr>();
   /// Load the VTT.
   llvm::Value *VTT = CGF.LoadCXXVTT();
   if (VirtualPointerIndex) {
     if (CGM.getLangOpts().Cheerp) {
-      VTT = CGF.Builder.CreateConstInBoundsGEP1_32(CGF.VoidPtrTy, VTT, VirtualPointerIndex);
+      VTT = CGF.Builder.CreateConstInBoundsGEP1_32(CGF.getVoidPtrTy(asmjs), VTT, VirtualPointerIndex);
     }
     else {
       VTT = CGF.Builder.CreateConstInBoundsGEP1_64(CGF.VoidPtrTy, VTT, VirtualPointerIndex);
@@ -2128,7 +2181,7 @@ llvm::Value *ItaniumCXXABI::getVTableAddressPointInStructorWithVTT(
   }
 
   // And load the address point from the VTT.
-  return CGF.Builder.CreateAlignedLoad(CGF.VoidPtrTy, VTT,
+  return CGF.Builder.CreateAlignedLoad(CGF.getVoidPtrTy(asmjs), VTT,
                                        CGF.getPointerAlign());
 }
 
@@ -2165,7 +2218,8 @@ llvm::GlobalVariable *ItaniumCXXABI::getAddrOfVTable(const CXXRecordDecl *RD,
 
   VTable = CGM.CreateOrReplaceCXXRuntimeVariable(
       Name, VTableType, llvm::GlobalValue::ExternalLinkage,
-      getContext().toCharUnitsFromBits(PAlign).getQuantity());
+      getContext().toCharUnitsFromBits(PAlign).getQuantity(),
+      getContext().getCheerpTypeAddressSpace(RD));
   VTable->setUnnamedAddr(llvm::GlobalValue::UnnamedAddr::Global);
 
   // In MS C++ if you have a class with virtual functions in which you are using
@@ -2206,14 +2260,16 @@ CGCallee ItaniumCXXABI::getVirtualFunctionPointer(CodeGenFunction &CGF,
   llvm::Type *VTablePointedType = nullptr;
   auto *MethodDecl = cast<CXXMethodDecl>(GD.getDecl());
   llvm::Value* VTable = NULL;
-  if(CGF.getTarget().isByteAddressable()) {
+  if(!CGF.getLangOpts().Cheerp) {
     VTablePointedType = TyPtr;
     VTable = CGF.GetVTablePtr(
       This, TyPtr->getPointerTo(), MethodDecl->getParent());
   } else {
     const CXXRecordDecl *RD = MethodDecl->getParent();
+    bool asmjs = RD->hasAttr<AsmJSAttr>();
+    unsigned AS = cheerp::getCheerpDataASForSection(asmjs);
     VTablePointedType = CGM.getTypes().GetPrimaryVTableType(RD);
-    llvm::Type* VTableType = VTablePointedType->getPointerTo();
+    llvm::Type* VTableType = VTablePointedType->getPointerTo(AS);
     VTable = CGF.GetVTablePtr(This, VTableType, MethodDecl->getParent());
   }
 
@@ -2236,7 +2292,7 @@ CGCallee ItaniumCXXABI::getVirtualFunctionPointer(CodeGenFunction &CGF,
           CGM.getIntrinsic(llvm::Intrinsic::load_relative, {CGM.Int32Ty}),
           {VTable, llvm::ConstantInt::get(CGM.Int32Ty, 4 * VTableIndex)});
       VFuncLoad = CGF.Builder.CreateBitCast(Load, TyPtr);
-    } else if(CGF.getTarget().isByteAddressable()) {
+    } else if(!CGF.getLangOpts().Cheerp) {
       VTable =
           CGF.Builder.CreateBitCast(VTable, TyPtr->getPointerTo());
       VTablePointedType = TyPtr;
@@ -2265,10 +2321,13 @@ CGCallee ItaniumCXXABI::getVirtualFunctionPointer(CodeGenFunction &CGF,
                               llvm::ArrayRef<llvm::Metadata *>()));
       }
     }
-    if(CGF.getTarget().isByteAddressable()) {
+    if(!CGF.getLangOpts().Cheerp) {
       VFunc = VFuncLoad;
     } else {
-      VFunc = CGF.Builder.CreateBitCast(VFuncLoad, Ty->getPointerTo());
+      const CXXRecordDecl *RD = MethodDecl->getParent();
+      bool asmjs = RD->hasAttr<AsmJSAttr>();
+      unsigned AS = cheerp::getCheerpFunctionASForSection(asmjs);
+      VFunc = CGF.Builder.CreateBitCast(VFuncLoad, Ty->getPointerTo(AS));
     }
   }
 
@@ -2377,10 +2436,10 @@ static llvm::Value *performTypeAdjustment(CodeGenFunction &CGF,
   if (!NonVirtualAdjustment && !VirtualAdjustment)
     return InitialPtr.getPointer();
 
-  bool asmjs = AdjustmentTarget->hasAttr<AsmJSAttr>();
-  // Cheerp: Handle non byte addressable case first
-  if (!CGF.getTarget().isByteAddressable())
+  if (CGF.getLangOpts().Cheerp)
   {
+    bool asmjs = AdjustmentTarget->hasAttr<AsmJSAttr>();
+    unsigned AS = cheerp::getCheerpDataASForSection(asmjs);
     Address Ptr = InitialPtr;
     if(IsReturnAdjustment)
     {
@@ -2395,7 +2454,7 @@ static llvm::Value *performTypeAdjustment(CodeGenFunction &CGF,
 
       if (VirtualAdjustment) {
         llvm::Type* VTablePointedTy = CGF.CGM.getTypes().GetSecondaryVTableType(AdjustmentSource);
-        llvm::Type* VTableTy = VTablePointedTy->getPointerTo();
+        llvm::Type* VTableTy = VTablePointedTy->getPointerTo(AS);
         llvm::Value *VTablePtr = CGF.GetVTablePtr(Ptr, VTableTy, AdjustmentSource);
         llvm::Value* VCallOffsetPtr = CGF.Builder.CreateStructGEP(VTablePointedTy, VTablePtr, VirtualAdjustment);
         llvm::Value* VCallOffset = CGF.Builder.CreateAlignedLoad(cast<llvm::GetElementPtrInst>(VCallOffsetPtr)->getResultElementType(), VCallOffsetPtr, CGF.getPointerAlign());
@@ -2409,7 +2468,7 @@ static llvm::Value *performTypeAdjustment(CodeGenFunction &CGF,
       Ptr = CGF.GenerateDowncast(Ptr, DowncastTarget, NonVirtualAdjustment);
       if (VirtualAdjustment) {
         llvm::Type* VTablePointedTy = CGF.CGM.getTypes().GetSecondaryVTableType(VirtualBase);
-        llvm::Type* VTableTy = VTablePointedTy->getPointerTo();
+        llvm::Type* VTableTy = VTablePointedTy->getPointerTo(AS);
         llvm::Value *VTablePtr = CGF.GetVTablePtr(Ptr, VTableTy, VirtualBase);
         llvm::Value* VCallOffsetPtr = CGF.Builder.CreateStructGEP(VTablePointedTy, VTablePtr, VirtualAdjustment);
         llvm::Value* VCallOffset = CGF.Builder.CreateAlignedLoad(cast<llvm::GetElementPtrInst>(VCallOffsetPtr)->getResultElementType(), VCallOffsetPtr, CGF.getPointerAlign());
@@ -2734,8 +2793,10 @@ void ItaniumCXXABI::EmitGuardedInit(CodeGenFunction &CGF,
                              CGM.getDataLayout().getABITypeAlignment(guardTy));
     }
   }
-  llvm::PointerType *guardPtrTy = guardTy->getPointerTo(
-      CGF.CGM.getDataLayout().getDefaultGlobalsAddressSpace());
+  unsigned guardAS = CGM.getLangOpts().Cheerp?
+    var->getAddressSpace() :
+    CGF.CGM.getDataLayout().getDefaultGlobalsAddressSpace();
+  llvm::PointerType *guardPtrTy = guardTy->getPointerTo(guardAS);
 
   // Create the guard variable if we don't already have it (as we
   // might if we're double-emitting this function body).
@@ -2754,7 +2815,10 @@ void ItaniumCXXABI::EmitGuardedInit(CodeGenFunction &CGF,
     guard = new llvm::GlobalVariable(CGM.getModule(), guardTy,
                                      false, var->getLinkage(),
                                      llvm::ConstantInt::get(guardTy, 0),
-                                     guardName.str());
+                                     guardName.str(),
+                                     nullptr,
+                                     llvm::GlobalValue::ThreadLocalMode::NotThreadLocal,
+                                     guardAS);
     guard->setDSOLocal(var->isDSOLocal());
     guard->setVisibility(var->getVisibility());
     guard->setDLLStorageClass(var->getDLLStorageClass());
@@ -2927,11 +2991,16 @@ static void emitGlobalDtorWithCXAAtExit(CodeGenFunction &CGF,
     Name = T.isOSDarwin() ?  "_tlv_atexit" : "__cxa_thread_atexit";
   }
 
+  unsigned AS = 0;
+  if (CGF.getLangOpts().Cheerp) {
+    AS = cheerp::getCheerpDefaultFunctionAS(CGF.getTarget().getTriple());
+  }
+
   // We're assuming that the destructor function is something we can
   // reasonably call with the default CC.  Go ahead and cast it to the
   // right prototype.
   llvm::Type *dtorTy =
-    llvm::FunctionType::get(CGF.VoidTy, CGF.Int8PtrTy, false)->getPointerTo();
+    llvm::FunctionType::get(CGF.VoidTy, CGF.Int8PtrTy, false)->getPointerTo(AS);
 
   // Preserve address space of addr.
   auto AddrAS = addr ? addr->getType()->getPointerAddressSpace() : 0;
@@ -2950,7 +3019,9 @@ static void emitGlobalDtorWithCXAAtExit(CodeGenFunction &CGF,
     llvm::FunctionType::get(CGF.IntTy, paramTys, false);
 
   // Fetch the actual function.
-  llvm::FunctionCallee atexit = CGF.CGM.CreateRuntimeFunction(atexitTy, Name);
+  llvm::FunctionCallee atexit = CGF.CGM.CreateRuntimeFunction(atexitTy, Name, llvm::AttributeList(),
+                                                              false, false, AS);
+
   if (llvm::Function *fn = dyn_cast<llvm::Function>(atexit.getCallee()))
     fn->setDoesNotThrow();
 
@@ -3160,9 +3231,18 @@ ItaniumCXXABI::getOrCreateThreadLocalWrapper(const VarDecl *VD,
       getContext().getPointerType(RetQT), FunctionArgList());
 
   llvm::FunctionType *FnTy = CGM.getTypes().GetFunctionType(FI);
+  unsigned WrapperAS = 0;
+  if (CGM.getLangOpts().Cheerp) {
+    assert(Val && Val->getType()->isPointerTy());
+    unsigned DataAS = Val->getType()->getPointerAddressSpace();
+    WrapperAS = cheerp::getCheerpFunctionAS(DataAS);
+  }
   llvm::Function *Wrapper =
       llvm::Function::Create(FnTy, getThreadLocalWrapperLinkage(VD, CGM),
-                             WrapperName.str(), &CGM.getModule());
+                             WrapperAS, WrapperName.str(), &CGM.getModule());
+  if (CGM.getLangOpts().Cheerp &&
+      WrapperAS == unsigned(cheerp::CheerpAS::Wasm))
+    Wrapper->setSection("asmjs");
 
   if (CGM.supportsCOMDAT() && Wrapper->isWeakForLinker())
     Wrapper->setComdat(CGM.getModule().getOrInsertComdat(Wrapper->getName()));
@@ -3218,12 +3298,17 @@ void ItaniumCXXABI::EmitThreadLocalInitFuncs(
     InitFunc = CGM.CreateGlobalInitOrCleanUpFunction(FTy, "__tls_init", FI,
                                                      SourceLocation(),
                                                      /*TLS=*/true);
+    unsigned GuardAS = CGM.getLangOpts().Cheerp
+        ? unsigned(cheerp::CheerpAS::Wasm) : 0;
     llvm::GlobalVariable *Guard = new llvm::GlobalVariable(
         CGM.getModule(), CGM.Int8Ty, /*isConstant=*/false,
         llvm::GlobalVariable::InternalLinkage,
-        llvm::ConstantInt::get(CGM.Int8Ty, 0), "__tls_guard");
+        llvm::ConstantInt::get(CGM.Int8Ty, 0), "__tls_guard",
+        /*InsertBefore=*/nullptr, llvm::GlobalVariable::NotThreadLocal, GuardAS);
     Guard->setThreadLocal(true);
     Guard->setThreadLocalMode(CGM.GetDefaultLLVMTLSModel());
+    if (CGM.getLangOpts().Cheerp)
+      Guard->setSection("asmjs");
 
     CharUnits GuardAlign = CharUnits::One();
     Guard->setAlignment(GuardAlign.getAsAlign());
@@ -3591,10 +3676,14 @@ ItaniumRTTIBuilder::GetAddrOfExternalRTTIDescriptor(QualType Ty) {
     // Note for the future: If we would ever like to do deferred emission of
     // RTTI, check if emitting vtables opportunistically need any adjustment.
 
+    unsigned AS = 0;
+    if (CGM.getLangOpts().Cheerp) {
+      AS = cheerp::getCheerpDefaultDataAS(CGM.getTriple());
+    }
     GV = new llvm::GlobalVariable(CGM.getModule(), CGM.Int8PtrTy,
                                   /*isConstant=*/true,
-                                  llvm::GlobalValue::ExternalLinkage, nullptr,
-                                  Name);
+                                  llvm::GlobalValue::ExternalLinkage, nullptr, Name,
+                                  nullptr, llvm::GlobalValue::NotThreadLocal, AS);
     const CXXRecordDecl *RD = Ty->getAsCXXRecordDecl();
     CGM.setGVProperties(GV, RD);
     // Import the typeinfo symbol when all non-inline virtual methods are
@@ -3607,7 +3696,13 @@ ItaniumRTTIBuilder::GetAddrOfExternalRTTIDescriptor(QualType Ty) {
     }
   }
 
-  return llvm::ConstantExpr::getBitCast(GV, CGM.getTarget().isByteAddressable() ? CGM.Int8PtrTy : CGM.getTypes().GetTypeInfoType()->getPointerTo());
+  if (CGM.getLangOpts().Cheerp) {
+    bool asmjs = CGM.getTriple().isCheerpWasm();
+    unsigned AS = cheerp::getCheerpDataASForSection(asmjs);
+    llvm::Type* TinfoPtrTy = CGM.getTypes().GetTypeInfoType()->getPointerTo(AS);
+    return llvm::ConstantExpr::getBitCast(GV, TinfoPtrTy);
+  }
+  return llvm::ConstantExpr::getBitCast(GV, CGM.Int8PtrTy);
 }
 
 /// TypeInfoIsInStandardLibrary - Given a builtin type, returns whether the type
@@ -3977,17 +4072,18 @@ void ItaniumRTTIBuilder::BuildVTablePointer(const Type *Ty) {
     break;
   }
 
-  if(!CGM.getTarget().isByteAddressable()) {
+  if(CGM.getLangOpts().Cheerp) {
     bool asmjs = CGM.getContext().getTargetInfo().getTriple().isCheerpWasm();
+    unsigned AS = cheerp::getCheerpDataASForSection(asmjs);
     llvm::Type* WrapperTypes[] = {CGM.getTypes().GetBasicVTableType(8, asmjs)};
     llvm::Type* VTableType = llvm::StructType::get(CGM.getLLVMContext(), WrapperTypes, false, NULL, /*bytelayout*/false, asmjs);
-    llvm::Constant *VTable = CGM.getModule().getOrInsertGlobal(VTableName, VTableType);
+    llvm::Constant *VTable = CGM.getModule().getOrInsertGlobal(VTableName, VTableType, AS);
     llvm::Constant *Zero = llvm::ConstantInt::get(CGM.Int32Ty, 0);
     llvm::SmallVector<llvm::Constant*, 2> GepIndexes;
     GepIndexes.push_back(Zero);
     GepIndexes.push_back(Zero);
     VTable = llvm::ConstantExpr::getInBoundsGetElementPtr(VTableType, VTable, GepIndexes);
-    VTable = llvm::ConstantExpr::getBitCast(VTable, CGM.getTypes().GetVTableBaseType(asmjs)->getPointerTo());
+    VTable = llvm::ConstantExpr::getBitCast(VTable, CGM.getTypes().GetVTableBaseType(asmjs)->getPointerTo(AS));
     Fields.push_back(VTable);
     return;
   }
@@ -4090,7 +4186,10 @@ llvm::Constant *ItaniumRTTIBuilder::BuildTypeInfo(QualType Ty) {
     assert(!OldGV->hasAvailableExternallyLinkage() &&
            "available_externally typeinfos not yet implemented");
 
-    return llvm::ConstantExpr::getBitCast(OldGV, CGM.getTarget().isByteAddressable() ? CGM.Int8PtrTy : CGM.getTypes().GetTypeInfoType()->getPointerTo());
+    if (CGM.getLangOpts().Cheerp) {
+      return llvm::ConstantExpr::getBitCast(OldGV, CGM.getTypes().GetTypeInfoType()->getPointerTo(OldGV->getAddressSpace()));
+    }
+    return llvm::ConstantExpr::getBitCast(OldGV, CGM.Int8PtrTy);
   }
 
   // Check if there is already an external RTTI descriptor for this type.
@@ -4258,7 +4357,7 @@ llvm::Constant *ItaniumRTTIBuilder::BuildTypeInfo(
     break;
   }
 
-  llvm::StructType* directBase = CGM.getTarget().isByteAddressable() ? NULL : TypeInfoType;
+  llvm::StructType* directBase = CGM.getLangOpts().Cheerp ? TypeInfoType : nullptr;
   llvm::Constant *Init = llvm::ConstantStruct::getAnon(Fields, false, directBase ? directBase : NULL, asmjs);
 
   SmallString<256> Name;
@@ -4266,9 +4365,14 @@ llvm::Constant *ItaniumRTTIBuilder::BuildTypeInfo(
   CGM.getCXXABI().getMangleContext().mangleCXXRTTI(Ty, Out);
   llvm::Module &M = CGM.getModule();
   llvm::GlobalVariable *OldGV = M.getNamedGlobal(Name);
+  unsigned AS = 0;
+  if (CGM.getLangOpts().Cheerp) {
+    AS = cheerp::getCheerpDataASForSection(asmjs);
+  }
   llvm::GlobalVariable *GV =
       new llvm::GlobalVariable(M, Init->getType(),
-                               /*isConstant=*/true, Linkage, Init, Name);
+                               /*isConstant=*/true, Linkage, Init, Name,
+                               nullptr, llvm::GlobalVariable::NotThreadLocal, AS);
 
   // Export the typeinfo in the same circumstances as the vtable is exported.
   auto GVDLLStorageClass = DLLStorageClass;
@@ -4332,7 +4436,10 @@ llvm::Constant *ItaniumRTTIBuilder::BuildTypeInfo(
   TypeName->setPartition(CGM.getCodeGenOpts().SymbolPartition);
   GV->setPartition(CGM.getCodeGenOpts().SymbolPartition);
 
-  return llvm::ConstantExpr::getBitCast(GV, CGM.getTarget().isByteAddressable() ? CGM.Int8PtrTy : CGM.getTypes().GetTypeInfoType()->getPointerTo());
+  if (CGM.getLangOpts().Cheerp) {
+    return llvm::ConstantExpr::getBitCast(GV, CGM.getTypes().GetTypeInfoType()->getPointerTo(GV->getAddressSpace()));
+  }
+  return llvm::ConstantExpr::getBitCast(GV, CGM.Int8PtrTy);
 }
 
 /// BuildObjCObjectTypeInfo - Build the appropriate kind of type_info
@@ -4862,8 +4969,11 @@ static llvm::FunctionCallee getBeginCatchFn(CodeGenModule &CGM, bool asmjs) {
   llvm::Type* RetTy = CGM.Int8PtrTy;
   llvm::Type* ArgTy = CGM.Int8PtrTy;
   const char* name = "__cxa_begin_catch";
+  unsigned FnAS = CGM.getDataLayout().getProgramAddressSpace();
   if (CGM.getLangOpts().Cheerp) {
     ArgTy = CGM.Int32Ty;
+    RetTy = CGM.getVoidPtrTy(asmjs);
+    FnAS = cheerp::getCheerpFunctionAS(RetTy->getPointerAddressSpace());
     if (asmjs)
       name = "__cxa_begin_catch_wasm";
   }
@@ -4871,7 +4981,7 @@ static llvm::FunctionCallee getBeginCatchFn(CodeGenModule &CGM, bool asmjs) {
   llvm::FunctionType *FTy = llvm::FunctionType::get(
       RetTy, ArgTy, /*isVarArg=*/false);
 
-  return CGM.CreateRuntimeFunction(FTy, name);
+  return CGM.CreateRuntimeFunction(FTy, name, llvm::AttributeList(), false, false, FnAS);
 }
 
 static llvm::FunctionCallee getEndCatchFn(CodeGenModule &CGM) {
@@ -4932,8 +5042,10 @@ namespace {
 /// \param EndMightThrow - true if __cxa_end_catch might throw
 static llvm::Value *CallBeginCatch(CodeGenFunction &CGF,
                                    llvm::Value *Exn,
-                                   bool EndMightThrow) {
-  bool asmjs = CGF.isAsmJSContext();
+                                   bool EndMightThrow,
+                                   QualType CaughtType = QualType()) {
+  bool asmjs = CaughtType.isNull() ? CGF.isAsmJSContext()
+                                   : isExceptionHandledInWasm(CGF, CaughtType);
   llvm::CallInst *call =
     CGF.EmitNounwindRuntimeCall(getBeginCatchFn(CGF.CGM, asmjs), Exn);
 
@@ -4962,7 +5074,7 @@ static void InitCatchParam(CodeGenFunction &CGF,
     bool EndCatchMightThrow = CaughtType->isRecordType();
 
     // __cxa_begin_catch returns the adjusted object pointer.
-    llvm::Value *AdjustedExn = CallBeginCatch(CGF, Exn, EndCatchMightThrow);
+    llvm::Value *AdjustedExn = CallBeginCatch(CGF, Exn, EndCatchMightThrow, CaughtType);
 
     // We have no way to tell the personality function that we're
     // catching by reference, so if we're catching a pointer,
@@ -5076,7 +5188,7 @@ static void InitCatchParam(CodeGenFunction &CGF,
   // that means a trivial copy is okay.
   const Expr *copyExpr = CatchParam.getInit();
   if (!copyExpr) {
-    llvm::Value *rawAdjustedExn = CallBeginCatch(CGF, Exn, true);
+    llvm::Value *rawAdjustedExn = CallBeginCatch(CGF, Exn, true, CatchType);
     llvm::Type *PtrTy = LLVMCatchTy->getPointerTo(rawAdjustedExn->getType()->getPointerAddressSpace());
     Address adjustedExn(CGF.Builder.CreateBitCast(rawAdjustedExn, PtrTy),
                         LLVMCatchTy, caughtExnAlignment);
@@ -5086,7 +5198,7 @@ static void InitCatchParam(CodeGenFunction &CGF,
     return;
   }
 
-  bool asmjs = CGF.isAsmJSContext();
+  bool asmjs = isExceptionHandledInWasm(CGF, CatchType);
   // We have to call __cxa_get_exception_ptr to get the adjusted
   // pointer before copying.
   llvm::CallInst *rawAdjustedExn =
@@ -5122,7 +5234,7 @@ static void InitCatchParam(CodeGenFunction &CGF,
   opaque.pop();
 
   // Finally we can call __cxa_begin_catch.
-  CallBeginCatch(CGF, Exn, true);
+  CallBeginCatch(CGF, Exn, true, CatchType);
 }
 
 /// Begins a catch statement by initializing the catch variable and
@@ -5228,7 +5340,9 @@ llvm::CallInst *
 ItaniumCXXABI::emitTerminateForUnexpectedException(CodeGenFunction &CGF,
                                                    llvm::Value *Exn) {
   // In C++, we want to call __cxa_begin_catch() before terminating.
-  if (Exn) {
+  // Cheerp: The WebAssemblyCXXABI skips this (see below), and since it raises
+  // the question of the address space of the exception, for now we skip it too
+  if (Exn && !CGF.getLangOpts().Cheerp) {
     assert(CGF.CGM.getLangOpts().CPlusPlus);
     return CGF.EmitNounwindRuntimeCall(getClangCallTerminateFn(CGF.CGM), Exn);
   }

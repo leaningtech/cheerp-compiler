@@ -35,6 +35,7 @@
 #include "clang/CodeGen/CGFunctionInfo.h"
 #include "clang/Frontend/FrontendDiagnostic.h"
 #include "llvm/ADT/ArrayRef.h"
+#include "llvm/Cheerp/AddressSpaces.h"
 #include "llvm/Frontend/OpenMP/OMPIRBuilder.h"
 #include "clang/CodeGen/CodeGenCheerp.h"
 #include "clang/Sema/SemaCheerp.h"
@@ -192,7 +193,7 @@ LValue CodeGenFunction::MakeNaturalAlignAddrLValue(llvm::Value *V, QualType T) {
   LValueBaseInfo BaseInfo;
   TBAAAccessInfo TBAAInfo;
   CharUnits Alignment = CGM.getNaturalTypeAlignment(T, &BaseInfo, &TBAAInfo);
-  Address Addr(V, ConvertTypeForMem(T), Alignment);
+  Address Addr(V, ConvertTypeForMemAt(T, V), Alignment);
   return LValue::MakeAddr(Addr, T, getContext(), BaseInfo, TBAAInfo);
 }
 
@@ -204,13 +205,24 @@ CodeGenFunction::MakeNaturalAlignPointeeAddrLValue(llvm::Value *V, QualType T) {
   TBAAAccessInfo TBAAInfo;
   CharUnits Align = CGM.getNaturalTypeAlignment(T, &BaseInfo, &TBAAInfo,
                                                 /* forPointeeType= */ true);
-  Address Addr(V, ConvertTypeForMem(T), Align);
+  Address Addr(V, ConvertTypeForMemAt(T, V), Align);
   return MakeAddrLValue(Addr, T, BaseInfo, TBAAInfo);
 }
 
 
 llvm::Type *CodeGenFunction::ConvertTypeForMem(QualType T) {
   return CGM.getTypes().ConvertTypeForMem(T);
+}
+
+llvm::Type *CodeGenFunction::ConvertTypeForMemAt(QualType T, llvm::Value *Ptr) {
+  if (getLangOpts().Cheerp) {
+    unsigned AS = Ptr->getType()->getPointerAddressSpace();
+    if (AS == unsigned(cheerp::CheerpAS::Wasm))
+      return CGM.getTypes().ConvertTypeForMemInSection(T, /*AsmJS=*/true);
+    if (AS == unsigned(cheerp::CheerpAS::GenericJS))
+      return CGM.getTypes().ConvertTypeForMemInSection(T, /*AsmJS=*/false);
+  }
+  return ConvertTypeForMem(T);
 }
 
 llvm::Type *CodeGenFunction::ConvertType(QualType T) {

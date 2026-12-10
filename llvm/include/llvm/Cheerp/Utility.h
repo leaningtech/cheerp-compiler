@@ -17,6 +17,7 @@
 #include <string>
 #include <unordered_set>
 #include "llvm/ADT/StringSet.h"
+#include "llvm/ADT/Triple.h"
 #include "llvm/Analysis/LoopInfo.h"
 #include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/SmallVector.h"
@@ -1004,7 +1005,14 @@ unsigned getVectorBitwidth(const llvm::FixedVectorType* vecType);
 bool hasSIMDAttribute(const llvm::Function* F);
 void removeSIMDAttribute(llvm::Function* F);
 
-}
+llvm::GlobalVariable* getOrCreateSretSlot(llvm::Module& m);
+
+// Returns the function with this name, declaring it in the given address
+// space if the module does not have it. A wasm function also gets its section.
+llvm::Function* getOrCreateFunction(llvm::Module& m, llvm::FunctionType* Ty,
+	llvm::StringRef Name, CheerpAS AS);
+
+} // namespace cheerp
 
 namespace std
 {

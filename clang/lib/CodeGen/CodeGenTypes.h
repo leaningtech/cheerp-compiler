@@ -94,13 +94,14 @@ class CodeGenTypes {
 
   SmallVector<const RecordDecl *, 8> DeferredRecords;
 
-  /// CHEERP: Whether the declaration that code is being generated for is in
-  /// the asmjs section.
+  /// CHEERP: Whether the declaration that owns the types being converted is in
+  /// the asmjs section. It decides the address space of pointers to types that
+  /// don't have one of their own.
   bool AsmJS;
 
   /// This map keeps cache of llvm::Types and maps clang::Type to
   /// corresponding llvm::Type.
-  llvm::DenseMap<const Type *, llvm::Type *> TypeCache;
+  llvm::DenseMap<std::pair<const Type *, char>, llvm::Type *> TypeCache;
 
   llvm::DenseMap<const Type *, llvm::Type *> RecordsWithOpaqueMemberPointers;
 
@@ -156,6 +157,17 @@ public:
   /// a type.  For example, the scalar representation for _Bool is i1, but the
   /// memory representation is usually i8 or i32, depending on the target.
   llvm::Type *ConvertTypeForMem(QualType T, bool ForBitField = false);
+
+  /// CHEERP: Convert a type as seen by a declaration that is not the current
+  /// owner, such as a callee, another global or the record of a field.
+  llvm::Type *ConvertTypeInSection(QualType T, bool AsmJS) {
+    CheerpSectionScope SectionScope(*this, AsmJS);
+    return ConvertType(T);
+  }
+  llvm::Type *ConvertTypeForMemInSection(QualType T, bool AsmJS) {
+    CheerpSectionScope SectionScope(*this, AsmJS);
+    return ConvertTypeForMem(T);
+  }
 
   /// GetFunctionType - Get the LLVM function type for \arg Info.
   llvm::FunctionType *GetFunctionType(const CGFunctionInfo &Info);
@@ -245,7 +257,7 @@ public:
   const CGFunctionInfo &arrangeFunctionDeclaration(const FunctionDecl *FD);
   const CGFunctionInfo &arrangeFreeFunctionCall(const CallArgList &Args,
                                                 const FunctionType *Ty,
-                                                bool ChainCall);
+                                                bool ChainCall, bool asmjs);
   const CGFunctionInfo &arrangeFreeFunctionType(CanQual<FunctionProtoType> Ty);
   const CGFunctionInfo &arrangeFreeFunctionType(CanQual<FunctionNoProtoType> Ty);
 
@@ -275,9 +287,11 @@ public:
   /// Block invocation functions are C functions with an implicit parameter.
   const CGFunctionInfo &arrangeBlockFunctionDeclaration(
                                                  const FunctionProtoType *type,
-                                                 const FunctionArgList &args);
+                                                 const FunctionArgList &args,
+                                                 bool asmjs);
   const CGFunctionInfo &arrangeBlockFunctionCall(const CallArgList &args,
-                                                 const FunctionType *type);
+                                                 const FunctionType *type,
+                                                 bool asmjs);
 
   /// C++ methods have some special rules and also have implicit parameters.
   const CGFunctionInfo &arrangeCXXMethodDeclaration(const CXXMethodDecl *MD);
@@ -292,7 +306,8 @@ public:
   const CGFunctionInfo &arrangeCXXMethodCall(const CallArgList &args,
                                              const FunctionProtoType *type,
                                              RequiredArgs required,
-                                             unsigned numPrefixArgs);
+                                             unsigned numPrefixArgs,
+                                             bool asmjs);
   const CGFunctionInfo &
   arrangeUnprototypedMustTailThunk(const CXXMethodDecl *MD);
   const CGFunctionInfo &arrangeMSCtorClosure(const CXXConstructorDecl *CD,
@@ -313,7 +328,8 @@ public:
                                                 ArrayRef<CanQualType> argTypes,
                                                 FunctionType::ExtInfo info,
                     ArrayRef<FunctionProtoType::ExtParameterInfo> paramInfos,
-                                                RequiredArgs args);
+                                                RequiredArgs args,
+                                                bool asmjs);
 
   /// Compute a new LLVM record layout object for the given record.
   std::unique_ptr<CGRecordLayout> ComputeRecordLayout(const RecordDecl *D,

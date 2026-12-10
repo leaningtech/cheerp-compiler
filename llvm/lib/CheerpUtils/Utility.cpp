@@ -688,7 +688,7 @@ CallInst* createCheerpAllocate(IRBuilderBase& Builder,
 	unsigned AS,
 	bool use_array)
 {
-	PointerType* PtrTy = Builder.getInt8PtrTy();
+	PointerType* PtrTy = Builder.getInt8PtrTy(unsigned(CheerpAS::Wasm));
 	auto Intr = use_array? Intrinsic::cheerp_allocate_array : Intrinsic::cheerp_allocate;
 	Type* retTy = elementType? elementType->getPointerTo(AS) : Builder.getInt8PtrTy(AS);
 	Type* Tys[] = { retTy };
@@ -708,7 +708,7 @@ llvm::CallInst* createCheerpReallocate(llvm::IRBuilderBase& Builder,
 	llvm::Value* ptrArg,
 	llvm::Value* sizeArg)
 {
-	PointerType* PtrTy = Builder.getInt8PtrTy();
+	PointerType* PtrTy = Builder.getInt8PtrTy(unsigned(CheerpAS::Wasm));
 	unsigned AS = cast<PointerType>(ptrArg->getType())->getAddressSpace();
 	Type* retTy = elementType? elementType->getPointerTo(AS) : Builder.getInt8PtrTy(AS);
 	Type* Tys[] = { retTy, ptrArg->getType() };
@@ -729,7 +729,7 @@ llvm::CallInst* createCheerpDeallocate(llvm::IRBuilderBase& Builder,
 	llvm::Type* elementType,
 	llvm::Value* ptrArg)
 {
-	PointerType* PtrTy = Builder.getInt8PtrTy();
+	PointerType* PtrTy = Builder.getInt8PtrTy(unsigned(CheerpAS::Wasm));
 	Type* Tys[] = { ptrArg->getType() };
 	Constant* origFuncArg = origFunc?
 		(Constant*)Builder.CreatePointerBitCastOrAddrSpaceCast(origFunc, PtrTy) :
@@ -1548,6 +1548,31 @@ bool InstElemIterator::isTwoElems(const llvm::Instruction* I, llvm::Type* Ty, in
 	auto kind = PA.getPointerKindForMemberPointer(b);
 	bool hasConstantOffset = PA.getConstantOffsetForMember(b) != NULL;
 	return (kind == SPLIT_REGULAR && !hasConstantOffset);
+}
+
+GlobalVariable* getOrCreateSretSlot(Module& m)
+{
+	unsigned AS = getCheerpDefaultDataAS(Triple(m.getTargetTriple()));
+	Type* Int32Ty = IntegerType::get(m.getContext(), 32);
+	return cast<GlobalVariable>(m.getOrInsertGlobal("cheerpSretSlot", Int32Ty, [&] {
+		auto* ret = new GlobalVariable(m, Int32Ty, false, GlobalVariable::ExternalLinkage,
+			nullptr, "cheerpSretSlot", nullptr, GlobalVariable::ThreadLocalMode::NotThreadLocal, unsigned(AS));
+		ret->setInitializer(ConstantInt::get(Int32Ty, 0));
+		return ret;
+	}));
+}
+
+llvm::Function* getOrCreateFunction(llvm::Module& m, llvm::FunctionType* Ty,
+	llvm::StringRef Name, CheerpAS AS) {
+	if (Function* F = m.getFunction(Name)) {
+		assert(F->getAddressSpace() == unsigned(AS));
+		return F;
+	}
+
+	Function* New = Function::Create(Ty, GlobalValue::ExternalLinkage, unsigned(AS), Name, &m);
+	if (AS == CheerpAS::Wasm)
+		New->setSection("asmjs");
+	return New;
 }
 
 }

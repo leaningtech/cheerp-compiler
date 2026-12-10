@@ -1435,7 +1435,24 @@ static Value *emitLibCall(LibFunc TheLibFunc, Type *ReturnType,
     return nullptr;
 
   StringRef FuncName = TLI->getName(TheLibFunc);
-  FunctionType *FuncType = FunctionType::get(ReturnType, ParamTypes, IsVaArgs);
+  // CHEERP: NOTE: a pointer in the signature is in the address space of the
+  // operand it receives, and a returned pointer in the one of the first
+  // pointer operand
+  SmallVector<Type *, 8> Params(ParamTypes.begin(), ParamTypes.end());
+  Optional<unsigned> PtrAS;
+  for (unsigned I = 0, E = std::min(Params.size(), Operands.size()); I != E; ++I) {
+    auto *PTy = dyn_cast<PointerType>(Params[I]);
+    if (!PTy || !Operands[I]->getType()->isPointerTy())
+      continue;
+    unsigned AS = Operands[I]->getType()->getPointerAddressSpace();
+    if (!PtrAS)
+      PtrAS = AS;
+    Params[I] = PointerType::getWithSamePointeeType(PTy, AS);
+  }
+  if (auto *PTy = dyn_cast<PointerType>(ReturnType))
+    if (PtrAS)
+      ReturnType = PointerType::getWithSamePointeeType(PTy, *PtrAS);
+  FunctionType *FuncType = FunctionType::get(ReturnType, Params, IsVaArgs);
   FunctionCallee Callee = getOrInsertLibFunc(M, *TLI, TheLibFunc, FuncType);
   inferNonMandatoryLibFuncAttrs(M, FuncName, *TLI);
   CallInst *CI = B.CreateCall(Callee, Operands, FuncName);
@@ -1853,11 +1870,12 @@ Value *llvm::emitFPutS(Value *Str, Value *File, IRBuilderBase &B,
 
   Type *IntTy = getIntTy(B, TLI);
   StringRef FPutsName = TLI->getName(LibFunc_fputs);
+  Value *CStr = castToCStr(Str, B);
   FunctionCallee F = getOrInsertLibFunc(M, *TLI, LibFunc_fputs, IntTy,
-                                        B.getInt8PtrTy(), File->getType());
+                                        CStr->getType(), File->getType());
   if (File->getType()->isPointerTy())
     inferNonMandatoryLibFuncAttrs(M, FPutsName, *TLI);
-  CallInst *CI = B.CreateCall(F, {castToCStr(Str, B), File}, FPutsName);
+  CallInst *CI = B.CreateCall(F, {CStr, File}, FPutsName);
 
   if (const Function *Fn =
           dyn_cast<Function>(F.getCallee()->stripPointerCasts()))
@@ -1873,14 +1891,15 @@ Value *llvm::emitFWrite(Value *Ptr, Value *Size, Value *File, IRBuilderBase &B,
 
   Type *SizeTTy = getSizeTTy(B, TLI);
   StringRef FWriteName = TLI->getName(LibFunc_fwrite);
+  Value *CStr = castToCStr(Ptr, B);
   FunctionCallee F = getOrInsertLibFunc(M, *TLI, LibFunc_fwrite,
-                                        SizeTTy, B.getInt8PtrTy(), SizeTTy,
+                                        SizeTTy, CStr->getType(), SizeTTy,
                                         SizeTTy, File->getType());
 
   if (File->getType()->isPointerTy())
     inferNonMandatoryLibFuncAttrs(M, FWriteName, *TLI);
   CallInst *CI =
-      B.CreateCall(F, {castToCStr(Ptr, B), Size,
+      B.CreateCall(F, {CStr, Size,
                        ConstantInt::get(SizeTTy, 1), File});
 
   if (const Function *Fn =

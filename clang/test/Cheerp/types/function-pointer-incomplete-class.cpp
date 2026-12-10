@@ -15,14 +15,14 @@ struct Holder {
   Local<Context> (*give)(int);
   int value;
 };
-// CHECK-DAG: %struct._Z6Holder = type {{.*}}{ i32 (%struct._Z5LocalI7ContextE*)*, void (%struct._Z5LocalI7ContextE*, i32)*, i32 }
+// CHECK-DAG: %struct._Z6Holder = type {{.*}}{ i32 (%struct._Z5LocalI7ContextE{{( addrspace\(.\))?}}*){{( addrspace\(.\))?}}*, void (%struct._Z5LocalI7ContextE{{( addrspace\(.\))?}}*, i32){{( addrspace\(.\))?}}*, i32 }
 
 // The class is being laid out when its member is converted.
 struct Node {
   void (*visit)(Node);
   Node *next;
 };
-// CHECK-DAG: %struct._Z4Node = type {{.*}}{ void (%struct._Z4Node*)*, %struct._Z4Node* }
+// CHECK-DAG: %struct._Z4Node = type {{.*}}{ void (%struct._Z4Node{{( addrspace\(.\))?}}*){{( addrspace\(.\))?}}*, %struct._Z4Node{{( addrspace\(.\))?}}* }
 
 int get(Holder *h) { return h->value; }
 Node *next(Node *n) { return n->next; }

@@ -23,7 +23,7 @@ using namespace llvm;
 static Function* wrapImport(Module& M, const Function* Orig)
 {
 	FunctionType* Ty = Orig->getFunctionType();
-	Function* Wrapper = cast<Function>(M.getOrInsertFunction(Twine("__wrapper__",Orig->getName()).str(), Ty).getCallee());
+	Function* Wrapper = getOrCreateFunction(M, Ty, Twine("__wrapper__",Orig->getName()).str(), CheerpAS::Client);
 
 	setForceRawAttribute(M, Wrapper);
 
@@ -53,7 +53,7 @@ static Function* wrapGlobal(Module& M, GlobalVariable* G)
 {
 	Type* RetTy = G->getType();
 	FunctionType* FTy = FunctionType::get(RetTy, false);
-	Function* Wrapper = cast<Function>(M.getOrInsertFunction(Twine("__wrapper__",G->getName()).str(), FTy).getCallee());
+	Function* Wrapper = getOrCreateFunction(M, FTy, Twine("__wrapper__",G->getName()).str(), CheerpAS::Client);
 	if (!Wrapper->empty())
 		return Wrapper;
 	BasicBlock* Entry = BasicBlock::Create(M.getContext(),"entry", Wrapper);
@@ -129,13 +129,13 @@ static void replaceAllUsesWithFiltered(Value* Old, T GetNew,
 		}
 		else if (ConstantExpr* CE = dyn_cast<ConstantExpr>(U.getUser()))
 		{
-			// We can only see bitcasts here since for globals we
+			// We can only see pointer casts here since for globals we
 			// allow only client types, which are opaque, and functions
-			// can only be bitcasted
-			assert(CE->getOpcode() == Instruction::BitCast);
+			// can only be cast
+			assert(CE->getOpcode() == Instruction::BitCast || CE->getOpcode() == Instruction::AddrSpaceCast);
 			replaceAllUsesWithFiltered<std::function<Value*(IRBuilder<>&)>>(CE, [&GetNew, CE](IRBuilder<>& Builder) {
 				Value* New = GetNew(Builder);
-				return Builder.CreateBitCast(New, CE->getType());
+				return Builder.CreatePointerBitCastOrAddrSpaceCast(New, CE->getType());
 			}, filter);
 		}
 	}

@@ -31,6 +31,8 @@
 #include "clang/Basic/SourceManager.h"
 #include "llvm/ADT/Hashing.h"
 #include "llvm/ADT/StringExtras.h"
+#include "clang/Sema/SemaDiagnostic.h"
+#include "llvm/Cheerp/AddressSpaces.h"
 #include "llvm/IR/DataLayout.h"
 #include "llvm/IR/Intrinsics.h"
 #include "llvm/IR/LLVMContext.h"
@@ -111,10 +113,10 @@ llvm::AllocaInst *CodeGenFunction::CreateTempAlloca(llvm::Type *Ty,
                                                     const Twine &Name,
                                                     llvm::Value *ArraySize,
                                                     uint32_t AS) {
+  AS = AS == std::numeric_limits<uint32_t>::max()? CGM.getDataLayout().getAllocaAddrSpace() : AS;
   if (ArraySize)
-    return Builder.CreateAlloca(Ty, ArraySize, Name);
-  return new llvm::AllocaInst(Ty, AS == 0? CGM.getDataLayout().getAllocaAddrSpace() : AS,
-                              ArraySize, Name, AllocaInsertPt);
+    return Builder.CreateAlloca(Ty, AS, ArraySize, Name);
+  return new llvm::AllocaInst(Ty, AS, ArraySize, Name, AllocaInsertPt);
 }
 
 /// CreateDefaultAlignTempAlloca - This creates an alloca with the
@@ -128,9 +130,107 @@ Address CodeGenFunction::CreateDefaultAlignTempAlloca(llvm::Type *Ty,
   return CreateTempAlloca(Ty, Align, Name);
 }
 
+llvm::Value *
+CodeGenFunction::EmitCheerpAddrSpaceConversion(llvm::Value *V,
+                                               llvm::Type *DestTy,
+                                               QualType DestPtrTy,
+                                               SourceLocation Loc,
+                                               bool ExplicitCastOfBytes) {
+  llvm::Type *DestElemTy = nullptr;
+  QualType PointeeTy =
+      DestPtrTy.isNull() ? QualType() : DestPtrTy->getPointeeType();
+  if (!PointeeTy.isNull())
+    DestElemTy = PointeeTy->isVoidType() ? Int8Ty : ConvertTypeForMem(PointeeTy);
+  return EmitCheerpAddrSpaceConversion(V, DestTy, DestElemTy, Loc,
+                                       ExplicitCastOfBytes);
+}
+
+llvm::Value *
+CodeGenFunction::EmitCheerpAddrSpaceConversion(llvm::Value *V,
+                                               llvm::Type *DestTy,
+                                               llvm::Type *DestElemTy,
+                                               SourceLocation Loc,
+                                               bool ExplicitCastOfBytes) {
+  using cheerp::CheerpAS;
+  llvm::Type *SrcTy = V->getType();
+  if (SrcTy == DestTy)
+    return V;
+  unsigned SrcAS = SrcTy->getPointerAddressSpace();
+  unsigned DestAS = DestTy->getPointerAddressSpace();
+  if (SrcAS == DestAS)
+    return Builder.CreateBitCast(V, DestTy);
+
+  auto IsJS = [](unsigned AS) {
+    return AS == unsigned(CheerpAS::GenericJS) ||
+           AS == unsigned(CheerpAS::Client) ||
+           AS == unsigned(CheerpAS::ByteLayout);
+  };
+  std::string Name = V->hasName() ? (V->getName() + ".ascast").str() : "";
+  // NOTE: the two address spaces of JS memory hold the same pointers. The
+  // default address space is not a Cheerp one: code that still uses it is not
+  // checked here
+  if (SrcAS == unsigned(CheerpAS::Default) ||
+      DestAS == unsigned(CheerpAS::Default) || (IsJS(SrcAS) && IsJS(DestAS)))
+    return Builder.CreatePointerBitCastOrAddrSpaceCast(V, DestTy, Name);
+
+  // NOTE: JS code reaches linear memory through a typed array, so only a
+  // pointer to a scalar becomes a JS pointer, and the pointee type picks the
+  // array. A pointer stored in linear memory is an address, not a JS pointer.
+  // Nothing in JS memory has an address in linear memory.
+  bool ToJS = SrcAS == unsigned(CheerpAS::Wasm) &&
+              DestAS == unsigned(CheerpAS::GenericJS);
+  // NOTE: while the LLVM pointer type has a pointee, that is the one the
+  // destination really has (a parameter is converted for the callee). With
+  // opaque pointers the pointee is the one the caller took from the C++ type
+  if (!DestTy->isOpaquePointerTy())
+    DestElemTy = DestTy->getNonOpaquePointerElementType();
+  if (ToJS && DestElemTy &&
+      (DestElemTy->isIntegerTy() || DestElemTy->isFloatingPointTy())) {
+    // NOTE: the JS pointer is the value that carries the pointee type: the
+    // writers pick the typed array from it
+    llvm::Value *Cast = Builder.CreateAddrSpaceCast(V, DestTy);
+    llvm::Function *F = CGM.getIntrinsic(llvm::Intrinsic::cheerp_typed_ptrcast,
+                                         {DestTy, DestTy});
+    llvm::CallBase *Typed = Builder.CreateCall(F, {Cast}, Name);
+    Typed->addRetAttr(llvm::Attribute::get(
+        getLLVMContext(), llvm::Attribute::ElementType, DestElemTy));
+    return Typed;
+  }
+
+  // NOTE: wasm data is carried through genericjs code as a void or char
+  // pointer, which is a view of the heap whose offset is the address. Casting
+  // it back is the user's statement that the pointer came from linear memory:
+  // nothing checks it
+  if (ExplicitCastOfBytes && IsJS(SrcAS) && DestAS == unsigned(CheerpAS::Wasm))
+    return Builder.CreateAddrSpaceCast(V, DestTy, Name);
+
+  if (!Loc.isValid())
+    Loc = CheerpCurStmtLoc;
+  if (!Loc.isValid() && CurCodeDecl)
+    Loc = CurCodeDecl->getLocation();
+  bool IsWasmSrc = SrcAS == unsigned(CheerpAS::Wasm);
+  bool IsWasmDest = DestAS == unsigned(CheerpAS::Wasm);
+  // NOTE: a function pointer is a table index in wasm and a function object
+  // in JS: neither can be made from the other
+  if ((DestElemTy && DestElemTy->isFunctionTy()) ||
+      (!SrcTy->isOpaquePointerTy() &&
+       SrcTy->getNonOpaquePointerElementType()->isFunctionTy()))
+    CGM.getDiags().Report(Loc, diag::err_cheerp_function_addrspace_conversion)
+        << (IsWasmSrc ? "wasm" : "genericjs")
+        << (IsWasmDest ? "wasm" : "genericjs");
+  else
+    CGM.getDiags().Report(Loc, diag::err_cheerp_addrspace_conversion)
+        << (IsWasmSrc ? "linear" : "JavaScript")
+        << (IsWasmDest ? "linear" : "JavaScript") << ToJS;
+  return Builder.CreatePointerBitCastOrAddrSpaceCast(V, DestTy, Name);
+}
+
 Address CodeGenFunction::CreateIRTemp(QualType Ty, const Twine &Name) {
   CharUnits Align = getContext().getTypeAlignInChars(Ty);
-  return CreateTempAlloca(ConvertType(Ty), Align, Name);
+  unsigned AS = CGM.getDataLayout().getAllocaAddrSpace();
+  if (getLangOpts().Cheerp)
+    AS = getContext().getCheerpTypeTargetAddressSpace(Ty, isAsmJSContext());
+  return CreateTempAlloca(ConvertType(Ty), Align, Name, nullptr, nullptr, AS);
 }
 
 Address CodeGenFunction::CreateMemTemp(QualType Ty, const Twine &Name,
@@ -141,8 +241,11 @@ Address CodeGenFunction::CreateMemTemp(QualType Ty, const Twine &Name,
 
 Address CodeGenFunction::CreateMemTemp(QualType Ty, CharUnits Align,
                                        const Twine &Name, Address *Alloca) {
+  unsigned AS = CGM.getDataLayout().getAllocaAddrSpace();
+  if (getLangOpts().Cheerp)
+    AS = getContext().getCheerpTypeTargetAddressSpace(Ty, isAsmJSContext());
   Address Result = CreateTempAlloca(ConvertTypeForMem(Ty), Align, Name,
-                                    /*ArraySize=*/nullptr, Alloca);
+                                    /*ArraySize=*/nullptr, Alloca, AS);
 
   if (Ty->isConstantMatrixType()) {
     auto *ArrayTy = cast<llvm::ArrayType>(Result.getElementType());
@@ -150,7 +253,7 @@ Address CodeGenFunction::CreateMemTemp(QualType Ty, CharUnits Align,
                                                 ArrayTy->getNumElements());
 
     Result = Address(
-        Builder.CreateBitCast(Result.getPointer(), VectorTy->getPointerTo()),
+        Builder.CreateBitCast(Result.getPointer(), VectorTy->getPointerTo(AS)),
         VectorTy, Result.getAlignment());
   }
   return Result;
@@ -158,7 +261,10 @@ Address CodeGenFunction::CreateMemTemp(QualType Ty, CharUnits Align,
 
 Address CodeGenFunction::CreateMemTempWithoutCast(QualType Ty, CharUnits Align,
                                                   const Twine &Name) {
-  return CreateTempAllocaWithoutCast(ConvertTypeForMem(Ty), Align, Name);
+  unsigned AS = CGM.getDataLayout().getAllocaAddrSpace();
+  if (getLangOpts().Cheerp)
+    AS = getContext().getCheerpTypeTargetAddressSpace(Ty, isAsmJSContext());
+  return CreateTempAllocaWithoutCast(ConvertTypeForMem(Ty), Align, Name, nullptr, AS);
 }
 
 Address CodeGenFunction::CreateMemTempWithoutCast(QualType Ty,
@@ -689,7 +795,10 @@ void CodeGenFunction::EmitTypeCheck(TypeCheckKind TCK, SourceLocation Loc,
   // isn't correct, the object-size check isn't supported by LLVM, and we can't
   // communicate the addresses to the runtime handler for the vptr check.
   if (Ptr->getType()->getPointerAddressSpace())
+  {
+    if (!getLangOpts().Cheerp || Ptr->getType()->getPointerAddressSpace() != unsigned(cheerp::CheerpAS::Wasm))
     return;
+  }
 
   // Don't check pointers to volatile data. The behavior here is implementation-
   // defined.
@@ -1083,7 +1192,8 @@ Address CodeGenFunction::EmitPointerWithAlignment(const Expr *E,
 	  if ((CGM.getTarget().isByteAddressable()==false) && !getContext().hasSameType(ECE->getSubExpr()->getType(), ECE->getType())) {
             llvm::Function* intrinsic = CGM.GetUserCastIntrinsic(ECE,
               ECE->getSubExpr()->getType(),
-              ECE->getTypeAsWritten());
+              ECE->getTypeAsWritten(),
+              Addr.getPointer()->getType());
             llvm::CallBase* CB = Builder.CreateCall(intrinsic, Addr.getPointer());
             CB->addParamAttr(0, llvm::Attribute::get(CB->getContext(), llvm::Attribute::ElementType, Addr.getElementType()));
             Addr = Address(CB,
@@ -1175,8 +1285,9 @@ Address CodeGenFunction::EmitPointerWithAlignment(const Expr *E,
   // Otherwise, use the alignment of the type.
   CharUnits Align =
       CGM.getNaturalPointeeTypeAlignment(E->getType(), BaseInfo, TBAAInfo);
-  llvm::Type *ElemTy = ConvertTypeForMem(E->getType()->getPointeeType());
-  return Address(EmitScalarExpr(E), ElemTy, Align);
+  llvm::Value *Ptr = EmitScalarExpr(E);
+  llvm::Type *ElemTy = ConvertTypeForMemAt(E->getType()->getPointeeType(), Ptr);
+  return Address(Ptr, ElemTy, Align);
 }
 
 llvm::Value *CodeGenFunction::EmitNonNullRValueCheck(RValue RV, QualType T) {
@@ -1884,6 +1995,11 @@ void CodeGenFunction::EmitStoreOfScalar(llvm::Value *Value, Address Addr,
 
   Value = EmitToMemory(Value, Ty);
 
+  if (getLangOpts().Cheerp && Value->getType()->isPointerTy() &&
+      Addr.getElementType()->isPointerTy())
+    Value = EmitCheerpAddrSpaceConversion(Value, Addr.getElementType(), Ty,
+                                          SourceLocation());
+
   LValue AtomicLValue =
       LValue::MakeAddr(Addr, Ty, getContext(), BaseInfo, TBAAInfo);
   if (Ty->isAtomicType() ||
@@ -2541,7 +2657,7 @@ CodeGenFunction::EmitLoadOfReference(LValue RefLVal,
   CharUnits Align = CGM.getNaturalTypeAlignment(
       PointeeType, PointeeBaseInfo, PointeeTBAAInfo,
       /* forPointeeType= */ true);
-  return Address(Load, ConvertTypeForMem(PointeeType), Align);
+  return Address(Load, ConvertTypeForMemAt(PointeeType, Load), Align);
 }
 
 LValue CodeGenFunction::EmitLoadOfReferenceLValue(LValue RefLVal) {
@@ -2558,7 +2674,7 @@ Address CodeGenFunction::EmitLoadOfPointer(Address Ptr,
                                            LValueBaseInfo *BaseInfo,
                                            TBAAAccessInfo *TBAAInfo) {
   llvm::Value *Addr = Builder.CreateLoad(Ptr);
-  return Address(Addr, ConvertTypeForMem(PtrTy->getPointeeType()),
+  return Address(Addr, ConvertTypeForMemAt(PtrTy->getPointeeType(), Addr),
                  CGM.getNaturalTypeAlignment(PtrTy->getPointeeType(), BaseInfo,
                                              TBAAInfo,
                                              /*forPointeeType=*/true));
@@ -2593,7 +2709,7 @@ static LValue EmitGlobalVarDeclLValue(CodeGenFunction &CGF,
   if (VD->getTLSKind() != VarDecl::TLS_None)
     V = CGF.Builder.CreateThreadLocalAddress(V);
 
-  llvm::Type *RealVarTy = CGF.getTypes().ConvertTypeForMem(VD->getType());
+  llvm::Type *RealVarTy = CGF.getTypes().ConvertTypeForMemInSection(VD->getType(), VD->hasAttr<AsmJSAttr>());
   V = EmitBitCastOfLValueToProperType(CGF, V, RealVarTy);
   CharUnits Alignment = CGF.getContext().getDeclAlign(VD);
   Address Addr(V, RealVarTy, Alignment);
@@ -2631,7 +2747,7 @@ static llvm::Constant *EmitFunctionDeclPointer(CodeGenModule &CGM,
           CGM.getContext().getFunctionNoProtoType(Proto->getReturnType());
       NoProtoType = CGM.getContext().getPointerType(NoProtoType);
       V = llvm::ConstantExpr::getBitCast(V,
-                                      CGM.getTypes().ConvertType(NoProtoType));
+                                      CGM.getTypes().ConvertTypeInSection(NoProtoType, FD->hasAttr<AsmJSAttr>()));
     }
   }
   return V;
@@ -3014,10 +3130,6 @@ LValue CodeGenFunction::EmitUnaryOpLValue(const UnaryOperator *E) {
 LValue CodeGenFunction::EmitStringLiteralLValue(const StringLiteral *E) {
   auto S = CGM.GetAddrOfConstantStringFromLiteral(E);
 
-  // CHEERP: if the parent function is in the asmjs section, so is the string
-  // literal
-  if (isAsmJSContext())
-    cast<llvm::GlobalVariable>(S.getPointer())->setSection("asmjs");
   return MakeAddrLValue(S,
                         E->getType(), AlignmentSource::Decl);
 }
@@ -3052,11 +3164,6 @@ LValue CodeGenFunction::EmitPredefinedLValue(const PredefinedExpr *E) {
     }
   }
   auto C = CGM.GetAddrOfConstantStringFromLiteral(SL, GVName);
-  // CHEERP: if the parent function is in the asmjs section, so is the string
-  // literal
-  assert(CurFn);
-  if (isAsmJSContext())
-    cast<llvm::GlobalVariable>(C.getPointer())->setSection("asmjs");
   return MakeAddrLValue(C, E->getType(), AlignmentSource::Decl);
 }
 
@@ -3793,7 +3900,7 @@ static Address emitArraySubscriptGEP(CodeGenFunction &CGF, Address addr,
                                                         idx, DbgInfo);
   }
 
-  return Address(eltPtr, CGF.ConvertTypeForMem(eltType), eltAlign);
+  return Address(eltPtr, CGF.ConvertTypeForMemAt(eltType, eltPtr), eltAlign);
 }
 
 LValue CodeGenFunction::EmitArraySubscriptExpr(const ArraySubscriptExpr *E,
@@ -4472,6 +4579,8 @@ LValue CodeGenFunction::EmitLValueForField(LValue base,
     }
   }
 
+  bool asmjs = field->getParent()->hasAttr<AsmJSAttr>();
+
   unsigned RecordCVR = base.getVRQualifiers();
   if (rec->isUnion()) {
     // For unions, there is no pointer adjustment.
@@ -4494,14 +4603,14 @@ LValue CodeGenFunction::EmitLValueForField(LValue base,
 
     if (FieldType->isReferenceType())
       addr = Builder.CreateElementBitCast(
-          addr, CGM.getTypes().ConvertTypeForMem(FieldType), field->getName());
+          addr, CGM.getTypes().ConvertTypeForMemInSection(FieldType, asmjs), field->getName());
   } else if (!CGM.getTarget().isByteAddressable() &&
              // Cheerp: a zero-sized field ([[no_unique_address]] of an empty
              // type) has no LLVM field, emitAddrOfFieldStorage handles it
              !field->isZeroSize(getContext()) &&
              CGM.getTypes().getCGRecordLayout(rec).getLLVMFieldNo(field) == 0xffffffff) {
     // Cheerp: If the first member is a struct we want to collapse it into the parent, and we use upcast_collapsed to access it
-    addr = GenerateUpcastCollapsed(addr, CGM.getTypes().ConvertTypeForMem(FieldType), addr.getAddressSpace());
+    addr = GenerateUpcastCollapsed(addr, CGM.getTypes().ConvertTypeForMemInSection(FieldType, asmjs), addr.getAddressSpace());
   } else {
     if (!IsInPreservedAIRegion &&
         (!getDebugInfo() || !rec->hasAttr<BPFPreserveAccessIndexAttr>()))
@@ -4530,7 +4639,7 @@ LValue CodeGenFunction::EmitLValueForField(LValue base,
   // will need a bitcast if the LLVM type laid out doesn't match the desired
   // type.
   addr = Builder.CreateElementBitCast(
-      addr, CGM.getTypes().ConvertTypeForMem(FieldType), field->getName());
+      addr, CGM.getTypes().ConvertTypeForMemInSection(FieldType, asmjs), field->getName());
 
   if (field->hasAttr<AnnotateAttr>())
     addr = EmitFieldAnnotations(field, addr);
@@ -4927,8 +5036,9 @@ LValue CodeGenFunction::EmitCastLValue(const CastExpr *E) {
     else
     {
       llvm::Function* intrinsic = CGM.GetUserCastIntrinsic(CE,
-		      getContext().getPointerType(E->getSubExpr()->getType()),
-		      CE->getTypeAsWritten());
+        getContext().getPointerType(E->getSubExpr()->getType()),
+        CE->getTypeAsWritten(),
+        V.getPointer()->getType());
       llvm::CallBase* CB = Builder.CreateCall(intrinsic, V.getPointer());
       CB->addParamAttr(0, llvm::Attribute::get(CB->getContext(), llvm::Attribute::ElementType, V.getElementType()));
       V = Address(CB,
@@ -5497,8 +5607,22 @@ RValue CodeGenFunction::EmitCall(QualType CalleeType, const CGCallee &OrigCallee
   EmitCallArgs(Args, dyn_cast<FunctionProtoType>(FnType), E->arguments(),
                E->getDirectCallee(), /*ParamsToSkip*/ 0, Order);
 
+  bool asmjs = false;
+  if (getContext().getLangOpts().Cheerp) {
+    LangAS CalleeAS = PointeeType.getAddressSpace();
+    if (CalleeAS != LangAS::Default) {
+      asmjs = CalleeAS == LangAS::cheerp_wasm;
+    } else if (auto *CalleeDecl = dyn_cast_or_null<FunctionDecl>(TargetDecl)) {
+      asmjs = CalleeDecl->hasAttr<AsmJSAttr>();
+    } else {
+      // NOTE: a function pointer is called as a function of the section that
+      // its value belongs to, which is not always the section of the caller
+      asmjs = Callee.getFunctionPointer()->getType()->getPointerAddressSpace() ==
+              unsigned(cheerp::CheerpAS::Wasm);
+    }
+  }
   const CGFunctionInfo &FnInfo = CGM.getTypes().arrangeFreeFunctionCall(
-      Args, FnType, /*ChainCall=*/Chain);
+      Args, FnType, /*ChainCall=*/Chain, asmjs);
 
   // C99 6.5.2.2p6:
   //   If the expression that denotes the called function has a type
