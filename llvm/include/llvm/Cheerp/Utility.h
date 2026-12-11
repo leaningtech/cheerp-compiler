@@ -176,6 +176,11 @@ inline bool needsAtomicAccess(const T& I)
 // CheerpOS: Returns the cheerp_locals_stack intrinsic of the function, or null if there is no locals stack
 const llvm::Instruction* getLocalsStack(const llvm::Function& F);
 
+// Returns the call in tail position before the return, or null if there is none.
+// The call is marked `tail`, its result is the returned value, and no instruction between the call
+// and the return generates code.
+const llvm::CallInst* getTailPositionCall(const llvm::ReturnInst& ret);
+
 bool mayContainSideEffects(const llvm::Value* V, const PointerAnalyzer& PA);
 
 llvm::Function* getMainFunction(llvm::Module& module);

@@ -169,6 +169,23 @@ const Instruction* getLocalsStack(const Function& F)
 	return nullptr;
 }
 
+const CallInst* getTailPositionCall(const ReturnInst& ret)
+{
+	const Instruction* prev = ret.getPrevNonDebugInstruction();
+	while(prev && prev->isLifetimeStartOrEnd())
+		prev = prev->getPrevNonDebugInstruction();
+	const CallInst* ci = dyn_cast_or_null<CallInst>(prev);
+	if(!ci || !ci->isTailCall() || ci->isInlineAsm())
+		return nullptr;
+	// NOTE: The arguments of a variadic call are stored in the frame of the caller
+	if(ci->getFunctionType()->isVarArg())
+		return nullptr;
+	const Value* retVal = ret.getReturnValue();
+	if(retVal ? retVal != ci : !ci->getType()->isVoidTy())
+		return nullptr;
+	return ci;
+}
+
 bool isInlineable(const Instruction& I, const PointerAnalyzer& PA)
 {
 	InlineableCache cache(PA);
