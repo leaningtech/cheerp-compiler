@@ -89,6 +89,20 @@ public:
 
 //===----------------------------------------------------------------------===//
 //
+// TailCallReturnDuplication
+//
+// This pass gives a call its own return when the call is followed only by a branch
+// to a block that returns the result. The call is then in tail position and
+// can be compiled to a return_call.
+//
+class TailCallReturnDuplicationPass : public llvm::PassInfoMixin<TailCallReturnDuplicationPass> {
+public:
+	PreservedAnalyses run(llvm::Function& F, llvm::FunctionAnalysisManager& FAM);
+	static bool isRequired() { return true;}
+};
+
+//===----------------------------------------------------------------------===//
+//
 // LowerAndOrBranches
 //
 class LowerAndOrBranchesPass : public llvm::PassInfoMixin<LowerAndOrBranchesPass> {
