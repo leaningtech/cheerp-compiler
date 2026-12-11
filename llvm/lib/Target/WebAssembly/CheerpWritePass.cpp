@@ -241,7 +241,11 @@ bool CheerpWritePass::runOnModule(Module& M)
   MPM.addPass(cheerp::GlobalDepsAnalyzerPass(mathMode, /*resolveAliases*/true));
   MPM.addPass(cheerp::InvokeWrappingPass());
   if (isWasmTarget)
+  {
+    if (WasmReturnCalls)
+      MPM.addPass(createModuleToFunctionPassAdaptor(cheerp::TailCallReturnDuplicationPass()));
     MPM.addPass(cheerp::AllocaLoweringPass(!isWasmOnly && !LowerAtomics));
+  }
   MPM.addPass(cheerp::ThreadLocalLoweringPass());
   MPM.addPass(cheerp::FFIWrappingPass());
   MPM.addPass(createModuleToFunctionPassAdaptor(cheerp::FixIrreducibleControlFlowPass()));

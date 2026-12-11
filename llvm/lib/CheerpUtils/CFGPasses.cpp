@@ -15,6 +15,8 @@
 #include "llvm/Cheerp/PointerAnalyzer.h"
 #include "llvm/Cheerp/Registerize.h"
 #include "llvm/Cheerp/LinearMemoryHelper.h"
+#include "llvm/Cheerp/Utility.h"
+#include "llvm/IR/CFG.h"
 #include "llvm/Transforms/Utils/BasicBlockUtils.h"
 
 namespace cheerp {
@@ -88,6 +90,55 @@ PreservedAnalyses RemoveFwdBlocksPass::run(llvm::Function& F, llvm::FunctionAnal
 		PA.preserve<cheerp::LinearMemoryAnalysis>();
 		return PA;
 		}
+}
+
+PreservedAnalyses TailCallReturnDuplicationPass::run(llvm::Function& F, llvm::FunctionAnalysisManager& FAM)
+{
+	if (F.getSection() != StringRef("asmjs"))
+		return PreservedAnalyses::all();
+
+	SmallVector<ReturnInst*, 4> returns;
+	for (BasicBlock& BB: F)
+	{
+		ReturnInst* ret = dyn_cast<ReturnInst>(BB.getTerminator());
+		// We are only interested in blocks containing only the return and the PHI of its value
+		if (ret && BB.getFirstNonPHIOrDbgOrLifetime() == ret)
+			returns.push_back(ret);
+	}
+
+	bool changed = false;
+	for (ReturnInst* ret: returns)
+	{
+		BasicBlock* retBB = ret->getParent();
+		SmallVector<BasicBlock*, 4> preds(predecessors(retBB));
+		for (BasicBlock* predBB: preds)
+		{
+			BranchInst* predTerm = dyn_cast<BranchInst>(predBB->getTerminator());
+			if (!predTerm || predTerm->isConditional()) continue;
+			Value* retVal = ret->getReturnValue();
+			PHINode* phi = dyn_cast_or_null<PHINode>(retVal);
+			if (phi && phi->getParent() == retBB)
+				retVal = phi->getIncomingValueForBlock(predBB);
+			ReturnInst* predRet = ReturnInst::Create(F.getContext(), retVal, predTerm);
+			if (!getTailPositionCall(*predRet))
+			{
+				predRet->eraseFromParent();
+				continue;
+			}
+			retBB->removePredecessor(predBB);
+			predTerm->eraseFromParent();
+			changed = true;
+		}
+		if (retBB != &F.getEntryBlock() && pred_empty(retBB))
+			DeleteDeadBlock(retBB);
+	}
+
+	if (!changed)
+		return PreservedAnalyses::all();
+	PreservedAnalyses PA;
+	PA.preserve<cheerp::GlobalDepsAnalysis>();
+	PA.preserve<cheerp::InvokeWrappingAnalysis>();
+	return PA;
 }
 
 void LowerAndOrBranches::fixTargetPhis(llvm::BasicBlock* originalPred, llvm::BasicBlock* newBlock, llvm::BasicBlock* singleBlock, llvm::BasicBlock* doubleBlock)
