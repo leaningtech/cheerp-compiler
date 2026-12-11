@@ -5073,18 +5073,16 @@ CheerpWriter::COMPILE_INSTRUCTION_FEEDBACK CheerpWriter::compileCallInstruction(
 	Registerize::REGISTER_KIND kind = registerize.getRegKindFromType(retTy, asmjs);
 
 	// If the caller is genericjs, the callee is asmjs, and a SPLIT_REGULAR is returned,
-	// the function is returning the offset, not the object. So assign the main name now
-	// to the correct heap type, and the return value to oSlot, correctly shifted,
-	// afterwards
+	// the function is returning the offset, not the object. So assign the return value,
+	// correctly shifted, to the secondary name first, and the main name to the correct
+	// heap type afterwards
+	// NOTE: The callee can grow the memory, which replaces the heaps
 	bool asmjsCallee = calledFunc && calledFunc->getSection() == StringRef("asmjs");
-	uint32_t addrShift = 0;
 	if (!asmjs && asmjsCallee && kind == Registerize::OBJECT && retTy->isPointerTy() && PA.getPointerKindAssert(&ci) == SPLIT_REGULAR && !ci.use_empty())
 	{
 		// NOTE: With address spaces, we can keep the return value of wasm functions as raw and rely on the address space cast any pointer kind conversions.
 		// If that doesn't work out, though, there is some other work towards removing this GPET in https://github.com/leaningtech/cheerp-compiler/tree/remove-gpet-js-wasm-call
-		addrShift = compileHeapForType(cast<PointerType>(ci.getType())->getPointerElementType());
-		stream << ';' << NewLine;
-		stream << getName(&ci, 1) << '=';
+		stream << '(' << getName(&ci, 1) << '=';
 	}
 
 	if(!retTy->isVoidTy())
@@ -5211,10 +5209,15 @@ CheerpWriter::COMPILE_INSTRUCTION_FEEDBACK CheerpWriter::compileCallInstruction(
 					assert(!isInlineable(ci, PA));
 					if (asmjsCallee)
 					{
+						Type* elementType = cast<PointerType>(ci.getType())->getPointerElementType();
+						uint32_t addrShift = getHeapShiftForType(elementType);
 						if (addrShift != 0)
 							stream << pointerShiftOperator() << addrShift;
 						else
 							stream << pointerCoercionSuffix();
+						stream << ',';
+						compileHeapForType(elementType);
+						stream << ')';
 					}
 					else
 					{
