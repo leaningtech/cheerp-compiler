@@ -259,13 +259,16 @@ bool AllocaLowering::runOnFunction(Function& F, DominatorTree& DT, cheerp::Globa
 		NumAllocasTransformedToGEPs++;
 	}
 
-	// Pop the stack frame before rets
+	// Pop the stack frame before rets, or before the call in tail position if there is one
 	if (needFrame)
 	{
-		for (Instruction* ret: returns)
+		for (ReturnInst* ret: returns)
 		{
-			Instruction* MustTailCall = ret->getParent()->getTerminatingMustTailCall();
-			IRBuilder<> Builder(MustTailCall? MustTailCall : ret);
+			// NOTE: A musttail call must stay next to its return, whether return calls are enabled or not
+			const Instruction* TailCall = ret->getParent()->getTerminatingMustTailCall();
+			if (!TailCall && WasmReturnCalls)
+				TailCall = cheerp::getTailPositionCall(*ret);
+			IRBuilder<> Builder(TailCall? const_cast<Instruction*>(TailCall) : ret);
 			Builder.CreateCall(setStack, savedStack);
 		}
 	}
