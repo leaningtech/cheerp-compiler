@@ -2262,28 +2262,13 @@ bool CheerpWasmWriter::isTailCall(const CallInst& ci) const
 {
 	if(!WasmReturnCalls || !ci.isTailCall())
 		return false;
-	const Instruction* nextI = ci.getNextNode();
-	// The next inst must be a return
-	if(!isa<ReturnInst>(nextI))
-		return false;
-	// Both call and return are void
-	if(currentFun->getReturnType()->isVoidTy())
-		return ci.getType()->isVoidTy();
-	// The return uses the call
-	return nextI->getOperand(0) == &ci;
+	const ReturnInst* ret = dyn_cast<ReturnInst>(ci.getParent()->getTerminator());
+	return ret && getTailPositionCall(*ret) == &ci;
 }
 
 bool CheerpWasmWriter::isReturnPartOfTailCall(const Instruction& ti) const
 {
-	const BasicBlock* BB = ti.getParent();
-	// Make sure this return is not the first instruction of the block
-	if(&*BB->begin() == &ti)
-		return false;
-	const Instruction* TermPrev = ti.getPrevNode();
-	// Make sure the previous instruction is a call
-	if(!isa<CallInst>(TermPrev))
-		return false;
-	return isTailCall(*cast<CallInst>(TermPrev));
+	return WasmReturnCalls && getTailPositionCall(cast<ReturnInst>(ti));
 }
 
 void CheerpWasmWriter::checkAndSanitizeDependencies(InstructionToDependenciesMap& dependencies) const
@@ -3462,7 +3447,7 @@ bool CheerpWasmWriter::compileInlineInstruction(WasmBuffer& code, const Instruct
 				}
 			}
 
-			if(ci.getType()->isVoidTy())
+			if(useTailCall || ci.getType()->isVoidTy())
 				return true;
 			break;
 		}
