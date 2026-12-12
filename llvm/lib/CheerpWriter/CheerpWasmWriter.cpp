@@ -2129,7 +2129,19 @@ uint32_t CheerpWasmWriter::compileLoadStorePointer(WasmBuffer& code, const Value
 		offset = gepWriter.compileValues(/*positiveOffsetAllowed*/true);
 	} else {
 		const Constant* C = dyn_cast<Constant>(ptrOp);
-		if (!WasmSharedModule && C && !globalizedConstants.count(C))
+		// A thread local global, or a constant offset from one, is relative to the thread
+		// pointer: its static address is the same for all threads
+		APInt tlsOffset(32, 0);
+		const GlobalVariable* tlsGV = C ? dyn_cast<GlobalVariable>(C->stripAndAccumulateConstantOffsets(targetData, tlsOffset, /*AllowNonInbounds*/true)) : nullptr;
+		if (tlsGV && tlsGV->isThreadLocal())
+		{
+			compileThreadLocalLoad(code, tlsGV);
+			// An access before the start of the global would be undefined behaviour,
+			// and the offset of a load or store is unsigned
+			assert(!tlsOffset.isNegative());
+			offset = tlsOffset.getZExtValue();
+		}
+		else if (!WasmSharedModule && C && !globalizedConstants.count(C))
 		{
 			struct AddrListener: public LinearMemoryHelper::ByteListener
 			{
