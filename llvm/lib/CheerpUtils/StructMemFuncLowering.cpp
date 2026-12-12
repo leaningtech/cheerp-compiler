@@ -60,6 +60,18 @@ void StructMemFuncLowering::createMemFunc(IRBuilder<>* IRB, Value* baseDst, Valu
 	IRB->CreateMemCpy(dst, MaybeAlign(), src, MaybeAlign(), size, false, NULL, NULL, NULL, NULL, llvm::IRBuilderBase::CheerpTypeInfo(cast<GetElementPtrInst>(src)->getResultElementType()));
 }
 
+static Value* rawPointer(IRBuilder<>* IRB, Value* element, uint32_t offset, Type* type)
+{
+	unsigned AS = element->getType()->getPointerAddressSpace();
+	if(offset != 0)
+	{
+		Type* int8Type = IRB->getInt8Ty();
+		element = IRB->CreateBitCast(element, int8Type->getPointerTo(AS));
+		element = IRB->CreateConstGEP1_32(int8Type, element, offset);
+	}
+	return IRB->CreateBitCast(element, type->getPointerTo(AS));
+}
+
 void StructMemFuncLowering::copyValue(IRBuilder<>* IRB, Type* type, Value* dst, Value* src, uint32_t align, SmallVector<Metadata*, 8>& aliasScopes, MDNode* aliasDomain)
 {
 	Instruction* element = IRB->CreateAlignedLoad(type, src, MaybeAlign(align));
@@ -79,8 +91,31 @@ void StructMemFuncLowering::copyValue(IRBuilder<>* IRB, Type* type, Value* dst, 
 	}
 }
 
+void StructMemFuncLowering::createRawMemFunc(IRBuilder<>* IRB, Value* baseDst, Value* srcOrResetVal, bool isReset, Type* containingType, uint32_t baseAlign, uint32_t from, uint32_t to,
+						SmallVector<Value*, 8>& indexes, SmallVector<Metadata*, 8>* aliasScopes, MDNode* aliasDomain)
+{
+	Value* elementDst = IRB->CreateGEP(containingType, baseDst, indexes);
+	Value* elementSrc = isReset ? nullptr : IRB->CreateGEP(containingType, srcOrResetVal, indexes);
+	// i64 can only be used in wasm mode
+	const uint32_t maxSize = LinearOutput == Wasm ? 8 : 4;
+	for(uint32_t offset = from; offset < to;)
+	{
+		// The widest integer that is aligned here and does not go past the end
+		uint32_t size = std::min(maxSize, computeElemAlign(baseAlign, offset));
+		while(size > to - offset)
+			size /= 2;
+		IntegerType* type = IntegerType::get(IRB->getContext(), size * 8);
+		Value* dst = rawPointer(IRB, elementDst, offset, type);
+		if(isReset)
+			IRB->CreateAlignedStore(expandResetVal(IRB, srcOrResetVal, type), dst, MaybeAlign(size));
+		else
+			copyValue(IRB, type, dst, rawPointer(IRB, elementSrc, offset, type), size, *aliasScopes, aliasDomain);
+		offset += size;
+	}
+}
+
 void StructMemFuncLowering::recursiveCopy(IRBuilder<>* IRB, Value* baseDst, Value* baseSrc, Type* curType, Type* containingType,
-						Type* indexType, uint32_t baseAlign, SmallVector<Value*, 8>& indexes, SmallVector<Metadata*, 8>& aliasScopes, MDNode* aliasDomain)
+						Type* indexType, uint32_t baseAlign, uint32_t extent, SmallVector<Value*, 8>& indexes, SmallVector<Metadata*, 8>& aliasScopes, MDNode* aliasDomain)
 {
 	// For aggregates we push a new index and overwrite it for each element
 	if(StructType* ST=dyn_cast<StructType>(curType))
@@ -88,19 +123,27 @@ void StructMemFuncLowering::recursiveCopy(IRBuilder<>* IRB, Value* baseDst, Valu
 		assert(baseDst->getType() == containingType->getPointerTo(baseDst->getType()->getPointerAddressSpace()));
 		if (ST->hasByteLayout())
 			return createMemFunc(IRB, baseDst, baseSrc, containingType, DL->getTypeAllocSize(curType), indexes);
+		if(ST->getNumElements() == 0)
+			return createRawMemFunc(IRB, baseDst, baseSrc, /*isReset*/false, containingType, baseAlign, 0, extent, indexes, &aliasScopes, aliasDomain);
 		indexes.push_back(NULL);
 		const StructLayout* SL = DL->getStructLayout(ST);
 		for(uint32_t i=0;i<ST->getNumElements();i++)
 		{
 			indexes.back() = ConstantInt::get(indexType, i);
 			uint32_t elemAlign = computeElemAlign(baseAlign, SL->getElementOffset(i));
-			recursiveCopy(IRB, baseDst, baseSrc, ST->getElementType(i), containingType, indexType, elemAlign, indexes, aliasScopes, aliasDomain);
+			// The padding after an element is copied with it
+			uint32_t elemExtent = 0;
+			if(extent)
+				elemExtent = (i + 1 < ST->getNumElements() ? SL->getElementOffset(i + 1) : extent) - SL->getElementOffset(i);
+			recursiveCopy(IRB, baseDst, baseSrc, ST->getElementType(i), containingType, indexType, elemAlign, elemExtent, indexes, aliasScopes, aliasDomain);
 		}
 		indexes.pop_back();
 	}
 	else if(ArrayType* AT=dyn_cast<ArrayType>(curType))
 	{
 		Type* elementType = AT->getElementType();
+		uint32_t elemSize = DL->getTypeAllocSize(elementType);
+		uint32_t arraySize = elemSize * AT->getNumElements();
 		indexes.push_back(NULL);
 		if(AT->getNumElements() > 6)
 		{
@@ -113,7 +156,7 @@ void StructMemFuncLowering::recursiveCopy(IRBuilder<>* IRB, Value* baseDst, Valu
 			llvm::PHINode* index=IRB->CreatePHI(indexType, 2);
 			index->addIncoming(ConstantInt::get(indexType, 0), prevBlock);
 			indexes.back() = index;
-			recursiveCopy(IRB, baseDst, baseSrc, elementType, containingType, indexType, DL->getABITypeAlignment(elementType), indexes, aliasScopes, aliasDomain);
+			recursiveCopy(IRB, baseDst, baseSrc, elementType, containingType, indexType, DL->getABITypeAlignment(elementType), extent ? elemSize : 0, indexes, aliasScopes, aliasDomain);
 			Value* incrementedIndex = IRB->CreateAdd(index, ConstantInt::get(indexType, 1));
 			index->addIncoming(incrementedIndex, IRB->GetInsertBlock());
 			Value* finishedLooping=IRB->CreateICmp(CmpInst::ICMP_EQ, ConstantInt::get(indexType, AT->getNumElements()), incrementedIndex);
@@ -122,29 +165,30 @@ void StructMemFuncLowering::recursiveCopy(IRBuilder<>* IRB, Value* baseDst, Valu
 		}
 		else
 		{
-			uint32_t elemSize = DL->getTypeAllocSize(elementType);
 			for(uint32_t i=0;i<AT->getNumElements();i++)
 			{
 				indexes.back() = ConstantInt::get(indexType, i);
 				uint32_t elemAlign = computeElemAlign(baseAlign, elemSize * i);
-				recursiveCopy(IRB, baseDst, baseSrc, elementType, containingType, indexType, elemAlign, indexes, aliasScopes, aliasDomain);
+				recursiveCopy(IRB, baseDst, baseSrc, elementType, containingType, indexType, elemAlign, extent ? elemSize : 0, indexes, aliasScopes, aliasDomain);
 			}
 		}
 		indexes.pop_back();
+		// The padding after the array
+		if(extent > arraySize)
+			createRawMemFunc(IRB, baseDst, baseSrc, /*isReset*/false, containingType, baseAlign, arraySize, extent, indexes, &aliasScopes, aliasDomain);
 	}
 	else
 	{
-		Value* elementSrc = baseSrc;
-		Value* elementDst = baseDst;
-
 		assert(baseSrc->getType() == containingType->getPointerTo(baseSrc->getType()->getPointerAddressSpace()));
 		assert(baseSrc->getType() == baseDst->getType());
-		elementSrc = IRB->CreateGEP(containingType, baseSrc, indexes);
-		elementDst = IRB->CreateGEP(containingType, baseDst, indexes);
-
 		Type* loadType = GetElementPtrInst::getIndexedType(containingType, indexes);
-		assert(loadType->getPointerTo(elementSrc->getType()->getPointerAddressSpace()) == elementSrc->getType());
+		// With padding after the value, copy both as integers: usually a single wider one
+		if(extent > DL->getTypeStoreSize(loadType))
+			return createRawMemFunc(IRB, baseDst, baseSrc, /*isReset*/false, containingType, baseAlign, 0, extent, indexes, &aliasScopes, aliasDomain);
 
+		Value* elementSrc = IRB->CreateGEP(containingType, baseSrc, indexes);
+		Value* elementDst = IRB->CreateGEP(containingType, baseDst, indexes);
+		assert(loadType->getPointerTo(elementSrc->getType()->getPointerAddressSpace()) == elementSrc->getType());
 		copyValue(IRB, loadType, elementDst, elementSrc, baseAlign, aliasScopes, aliasDomain);
 	}
 }
@@ -164,24 +208,35 @@ Value* StructMemFuncLowering::expandResetVal(IRBuilder<>* IRB, Value* resetVal, 
 }
 
 void StructMemFuncLowering::recursiveReset(IRBuilder<>* IRB, Value* baseDst, Value* resetVal, Type* curType, Type* containingType,
-						Type* indexType, uint32_t baseAlign, SmallVector<Value*, 8>& indexes)
+						Type* indexType, uint32_t baseAlign, uint32_t extent, SmallVector<Value*, 8>& indexes)
 {
+	// With padding after a value, reset both as integers: usually a single wider one
+	if(!curType->isAggregateType() && extent > DL->getTypeStoreSize(curType))
+		return createRawMemFunc(IRB, baseDst, resetVal, /*isReset*/true, containingType, baseAlign, 0, extent, indexes, nullptr, nullptr);
 	// For aggregates we push a new index and overwrite it for each element
 	if(StructType* ST=dyn_cast<StructType>(curType))
 	{
+		if(ST->getNumElements() == 0)
+			return createRawMemFunc(IRB, baseDst, resetVal, /*isReset*/true, containingType, baseAlign, 0, extent, indexes, nullptr, nullptr);
 		indexes.push_back(NULL);
 		const StructLayout* SL = DL->getStructLayout(ST);
 		for(uint32_t i=0;i<ST->getNumElements();i++)
 		{
 			indexes.back() = ConstantInt::get(indexType, i);
 			uint32_t elemAlign = computeElemAlign(baseAlign, SL->getElementOffset(i));
-			recursiveReset(IRB, baseDst, resetVal, ST->getElementType(i), containingType, indexType, elemAlign, indexes);
+			// The padding after an element is reset with it
+			uint32_t elemExtent = 0;
+			if(extent)
+				elemExtent = (i + 1 < ST->getNumElements() ? SL->getElementOffset(i + 1) : extent) - SL->getElementOffset(i);
+			recursiveReset(IRB, baseDst, resetVal, ST->getElementType(i), containingType, indexType, elemAlign, elemExtent, indexes);
 		}
 		indexes.pop_back();
 	}
 	else if(ArrayType* AT=dyn_cast<ArrayType>(curType))
 	{
 		Type* elementType = AT->getElementType();
+		uint32_t elemSize = DL->getTypeAllocSize(elementType);
+		uint32_t arraySize = elemSize * AT->getNumElements();
 		indexes.push_back(NULL);
 		if(AT->getNumElements() > 6)
 		{
@@ -194,7 +249,7 @@ void StructMemFuncLowering::recursiveReset(IRBuilder<>* IRB, Value* baseDst, Val
 			llvm::PHINode* index=IRB->CreatePHI(indexType, 2);
 			index->addIncoming(ConstantInt::get(indexType, 0), prevBlock);
 			indexes.back() = index;
-			recursiveReset(IRB, baseDst, resetVal, elementType, containingType, indexType, DL->getABITypeAlignment(elementType), indexes);
+			recursiveReset(IRB, baseDst, resetVal, elementType, containingType, indexType, DL->getABITypeAlignment(elementType), extent ? elemSize : 0, indexes);
 			Value* incrementedIndex = IRB->CreateAdd(index, ConstantInt::get(indexType, 1));
 			index->addIncoming(incrementedIndex, IRB->GetInsertBlock());
 			Value* finishedLooping=IRB->CreateICmp(CmpInst::ICMP_EQ, ConstantInt::get(indexType, AT->getNumElements()), incrementedIndex);
@@ -203,15 +258,17 @@ void StructMemFuncLowering::recursiveReset(IRBuilder<>* IRB, Value* baseDst, Val
 		}
 		else
 		{
-			uint32_t elemSize = DL->getTypeAllocSize(elementType);
 			for(uint32_t i=0;i<AT->getNumElements();i++)
 			{
 				indexes.back() = ConstantInt::get(indexType, i);
 				uint32_t elemAlign = computeElemAlign(baseAlign, elemSize * i);
-				recursiveReset(IRB, baseDst, resetVal, elementType, containingType, indexType, elemAlign, indexes);
+				recursiveReset(IRB, baseDst, resetVal, elementType, containingType, indexType, elemAlign, extent ? elemSize : 0, indexes);
 			}
 		}
 		indexes.pop_back();
+		// The padding after the array
+		if(extent > arraySize)
+			createRawMemFunc(IRB, baseDst, resetVal, /*isReset*/true, containingType, baseAlign, arraySize, extent, indexes, nullptr, nullptr);
 	}
 	else if(IntegerType* IT=dyn_cast<IntegerType>(curType))
 	{
@@ -280,7 +337,7 @@ void StructMemFuncLowering::recursiveReset(IRBuilder<>* IRB, Value* baseDst, Val
 // Create a generalized loop, the index is either incremented until elementsCount is reached
 // or decremented from elementsCount-1 to 0. IRB already inserts inside currentBlock.
 void StructMemFuncLowering::createGenericLoop(IRBuilder<>* IRB, BasicBlock* previousBlock, BasicBlock* endBlock, BasicBlock* currentBlock,
-						Type* pointedType, Value* dst, Value* src, Value* elementsCount, MODE mode, uint32_t baseAlign, const bool isForward)
+						Type* pointedType, Value* dst, Value* src, Value* elementsCount, MODE mode, uint32_t baseAlign, bool asmjs, const bool isForward)
 {
 	Type* int32Type = IntegerType::get(previousBlock->getContext(), 32);
 	const bool needsLoop = !isa<ConstantInt>(elementsCount) || cast<ConstantInt>(elementsCount)->getZExtValue() != 1;
@@ -329,13 +386,17 @@ void StructMemFuncLowering::createGenericLoop(IRBuilder<>* IRB, BasicBlock* prev
 		dstVal = IRB->CreateInBoundsGEP(pointedType, dstVal, ConstantInt::get(int32Type, -1));
 	}
 
+	// In linear memory every byte of an element is copied or reset, also the padding of its type:
+	// a union is typed as one of its members, and the padding of that one may be data of another
+	const uint32_t extent = asmjs ? DL->getTypeAllocSize(pointedType) : 0;
+
 	// Now, recursively descend into the object to copy all the values
 	SmallVector<Value*, 8> indexes;
 	indexes.push_back(ConstantInt::get(int32Type, 0));
 
 	if (mode == MEMSET)
 	{
-		recursiveReset(IRB, dstVal, srcVal, pointedType, pointedType, int32Type, baseAlign, indexes);
+		recursiveReset(IRB, dstVal, srcVal, pointedType, pointedType, int32Type, baseAlign, extent, indexes);
 	}
 	else
 	{
@@ -346,7 +407,7 @@ void StructMemFuncLowering::createGenericLoop(IRBuilder<>* IRB, BasicBlock* prev
 			MDBuilder MDB(IRB->getContext());
 			newDomain = MDB.createAnonymousAliasScopeDomain("StructMemFuncLoweringDomain");
 		}
-		recursiveCopy(IRB, dstVal, srcVal, pointedType, pointedType, int32Type, baseAlign, indexes, aliasScopes, newDomain);
+		recursiveCopy(IRB, dstVal, srcVal, pointedType, pointedType, int32Type, baseAlign, extent, indexes, aliasScopes, newDomain);
 	}
 
 	if(needsLoop)
@@ -374,19 +435,19 @@ void StructMemFuncLowering::createGenericLoop(IRBuilder<>* IRB, BasicBlock* prev
 
 // Create a forward loop, the index is incremented until elementsCount is reached. IRB already inserts inside currentBlock.
 void StructMemFuncLowering::createForwardLoop(IRBuilder<>* IRB, BasicBlock* previousBlock, BasicBlock* endBlock, BasicBlock* currentBlock,
-						Type* pointedType, Value* dst, Value* src, Value* elementsCount, MODE mode, uint32_t baseAlign)
+						Type* pointedType, Value* dst, Value* src, Value* elementsCount, MODE mode, uint32_t baseAlign, bool asmjs)
 {
-	createGenericLoop(IRB, previousBlock, endBlock, currentBlock, pointedType, dst, src, elementsCount, mode, baseAlign, /*isForward*/true);
+	createGenericLoop(IRB, previousBlock, endBlock, currentBlock, pointedType, dst, src, elementsCount, mode, baseAlign, asmjs, /*isForward*/true);
 }
 
 // Create a backward loop, the index is increment from elementsCount-1 to 0. IRB already inserts inside currentBlock.
 void StructMemFuncLowering::createBackwardLoop(IRBuilder<>* IRB, BasicBlock* previousBlock, BasicBlock* endBlock, BasicBlock* currentBlock,
-						Type* pointedType, Value* dst, Value* src, Value* elementsCount, uint32_t baseAlign)
+						Type* pointedType, Value* dst, Value* src, Value* elementsCount, uint32_t baseAlign, bool asmjs)
 {
-	createGenericLoop(IRB, previousBlock, endBlock, currentBlock, pointedType, dst, src, elementsCount, MODE::MEMMOVE, baseAlign, /*isForward*/false);
+	createGenericLoop(IRB, previousBlock, endBlock, currentBlock, pointedType, dst, src, elementsCount, MODE::MEMMOVE, baseAlign, asmjs, /*isForward*/false);
 }
 
-bool StructMemFuncLowering::createLoops(llvm::BasicBlock& BB, llvm::BasicBlock* endLoop, llvm::Type* int32Type, llvm::Value* src, llvm::Value* dst, llvm::Value* size, llvm::Type* pointedType, MODE mode, uint32_t baseAlign)
+bool StructMemFuncLowering::createLoops(llvm::BasicBlock& BB, llvm::BasicBlock* endLoop, llvm::Type* int32Type, llvm::Value* src, llvm::Value* dst, llvm::Value* size, llvm::Type* pointedType, MODE mode, uint32_t baseAlign, bool asmjs)
 {
 	assert(dst->getType() == src->getType() || mode==MEMSET);
 	uint32_t byteSize = DL->getTypeAllocSize(pointedType);
@@ -417,13 +478,13 @@ bool StructMemFuncLowering::createLoops(llvm::BasicBlock& BB, llvm::BasicBlock* 
 		IRB.CreateCondBr(srcAfterDst, memmoveForward, memmoveBackward);
 		// Do the forward side
 		IRB.SetInsertPoint(memmoveForward);
-		createForwardLoop(&IRB, memfuncBody, endLoop, memmoveForward, pointedType, dst, src, elementsCount, mode, baseAlign);
+		createForwardLoop(&IRB, memfuncBody, endLoop, memmoveForward, pointedType, dst, src, elementsCount, mode, baseAlign, asmjs);
 		// Do the backward side
 		IRB.SetInsertPoint(memmoveBackward);
-		createBackwardLoop(&IRB, memfuncBody, endLoop, memmoveBackward, pointedType, dst, src, elementsCount, baseAlign);
+		createBackwardLoop(&IRB, memfuncBody, endLoop, memmoveBackward, pointedType, dst, src, elementsCount, baseAlign, asmjs);
 	}
 	else //if(mode == MEMCPY || mode == MEMSET)
-		createForwardLoop(&IRB, &BB, endLoop, memfuncBody, pointedType, dst, src, elementsCount, mode, baseAlign);
+		createForwardLoop(&IRB, &BB, endLoop, memfuncBody, pointedType, dst, src, elementsCount, mode, baseAlign, asmjs);
 	return true;
 }
 
@@ -580,7 +641,7 @@ bool StructMemFuncLowering::runOnBlock(BasicBlock& BB, bool asmjs)
 		//Now BB is linked to endblock by an unconditional jump
 		//Instead we need to check if we need to enter the loop
 		Instruction* oldBranch = BB.getTerminator();
-		if(createLoops(BB, endLoop, int32Type, src, dst, size, pointedType, mode, alignInt)) {
+		if(createLoops(BB, endLoop, int32Type, src, dst, size, pointedType, mode, alignInt, asmjs)) {
 			//Delete the old branch
 			oldBranch->eraseFromParent();
 		}
