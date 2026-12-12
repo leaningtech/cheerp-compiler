@@ -302,15 +302,28 @@ bool GlobalDepsAnalyzer::runOnModule( llvm::Module & module )
 						Type* t = ci->getType();
 						Value* X = ci->getOperand(0);
 
-						Value* bitWidth = ConstantInt::get(t, t->isIntegerTy(32) ? 32 : 64);
-						Value* bitWidthMin1 = ConstantInt::get(t, t->isIntegerTy(32) ? 31 : 63);
+						// LLVM narrows a cttz of a zero extended value, so any width may get
+						// here, but ctlz is only available for 32 and 64 bits: count in the
+						// wider type. A zero input still gives the width of the original type.
+						const uint32_t width = t->getScalarSizeInBits();
+						Type* wideT = t;
+						if (width != 32 && width != 64)
+						{
+							assert(t->isIntegerTy() && width < 64);
+							wideT = IntegerType::get(t->getContext(), width < 32 ? 32 : 64);
+							X = CastInst::Create(Instruction::ZExt, X, wideT, "cttz_zext", ci);
+						}
+						Value* bitWidth = ConstantInt::get(wideT, width);
+						Value* wideBitWidthMin1 = ConstantInt::get(wideT, wideT->getScalarSizeInBits() - 1);
 
-						Instruction* negateX = BinaryOperator::CreateSub(ConstantInt::get(t, 0), X, "cttz_neg", ci);
+						Instruction* negateX = BinaryOperator::CreateSub(ConstantInt::get(wideT, 0), X, "cttz_neg", ci);
 						Instruction* andNegX = BinaryOperator::CreateAnd(X, negateX, "cttz_and", ci);
-						Instruction* ctlz = CallInst::Create(Intrinsic::getDeclaration(&module, Intrinsic::ctlz, {t}), {andNegX, ci->getOperand(1)}, "cttz_call", ci);
-						Instruction* sub = BinaryOperator::CreateSub(bitWidthMin1, ctlz, "cttz_sub", ci);
-                                                Instruction* cmp = ICmpInst::Create(Instruction::ICmp, ICmpInst::ICMP_NE, ConstantInt::get(t, 0), ci->getOperand(0), "cttz_cmp", ci);
+						Instruction* ctlz = CallInst::Create(Intrinsic::getDeclaration(&module, Intrinsic::ctlz, {wideT}), {andNegX, ci->getOperand(1)}, "cttz_call", ci);
+						Instruction* sub = BinaryOperator::CreateSub(wideBitWidthMin1, ctlz, "cttz_sub", ci);
+						Instruction* cmp = ICmpInst::Create(Instruction::ICmp, ICmpInst::ICMP_NE, ConstantInt::get(wideT, 0), X, "cttz_cmp", ci);
 						Instruction* res = SelectInst::Create(cmp, sub, bitWidth, "cttz_select", ci);
+						if (wideT != t)
+							res = CastInst::Create(Instruction::Trunc, res, t, "cttz_trunc", ci);
 
 						ci->replaceAllUsesWith(res);
 
