@@ -157,6 +157,15 @@ bool GlobalDepsAnalyzer::runOnModule( llvm::Module & module )
 		}
 		if (!llcPass)
 		{
+			// A weak reference that nothing defines is null, as a native linker resolves it.
+			// The wrapper of an extern thread_local variable tests such a reference (_ZTH,
+			// which only exists for a dynamic initializer) before calling it.
+			// The declaration becomes unreachable and is removed with the other dead globals.
+			if (F.isDeclaration() && F.hasExternalWeakLinkage())
+			{
+				F.replaceAllUsesWith(ConstantPointerNull::get(F.getType()));
+				continue;
+			}
 			const auto builtinID = BuiltinInstr::getMathBuiltin(F);
 			const auto typedBuiltinID = TypedBuiltinInstr::getMathTypedBuiltin(F);
 
