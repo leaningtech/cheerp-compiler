@@ -3115,9 +3115,10 @@ bool CheerpWasmWriter::compileInlineInstruction(WasmBuffer& code, const Instruct
 					}
 					case Intrinsic::threadlocal_address:
 					{
-						// We encode this as an offset from the thread pointer.
-						const GlobalVariable *GV = dyn_cast<GlobalVariable>(I.getOperand(0));
-						compileThreadLocalLoad(code, GV);
+						// We encode this as an offset from the thread pointer. The operand may
+						// also be a constant offset from the global (an array decayed to its first
+						// element): compileOperand handles both.
+						compileOperand(code, I.getOperand(0));
 						return false;
 					}
 					case Intrinsic::cheerp_locals_stack:
