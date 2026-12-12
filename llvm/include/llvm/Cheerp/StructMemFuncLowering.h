@@ -28,6 +28,8 @@ private:
 	void recursiveCopy(IRBuilder<>* IRB, Value* baseDst, Value* baseSrc, Type* curType, Type* containingType, Type* indexType, uint32_t baseAlign, SmallVector<Value*, 8>& indexes,
 				SmallVector<Metadata*, 8>& aliasScopes, MDNode* aliasDomain);
 	void recursiveReset(IRBuilder<>* IRB, Value* baseDst, Value* resetVal, Type* curType, Type* containingType, Type* indexType, uint32_t baseAlign, SmallVector<Value*, 8>& indexes);
+	void copyValue(IRBuilder<>* IRB, Type* type, Value* dst, Value* src, uint32_t align, SmallVector<Metadata*, 8>& aliasScopes, MDNode* aliasDomain);
+	Value* expandResetVal(IRBuilder<>* IRB, Value* resetVal, IntegerType* IT);
 	void createMemFunc(IRBuilder<>* IRB, Value* baseDst, Value* baseSrc, Type* containingType, size_t size, SmallVector<Value*, 8>& indexes);
 	void createBackwardLoop(IRBuilder<>* IRB, BasicBlock* BB, BasicBlock* endLoop, BasicBlock* memfuncBody,
 				Type* pointedType, Value* dst, Value* src, Value* elementsCount, uint32_t baseAlign);

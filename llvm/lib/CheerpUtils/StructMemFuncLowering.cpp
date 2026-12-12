@@ -60,6 +60,25 @@ void StructMemFuncLowering::createMemFunc(IRBuilder<>* IRB, Value* baseDst, Valu
 	IRB->CreateMemCpy(dst, MaybeAlign(), src, MaybeAlign(), size, false, NULL, NULL, NULL, NULL, llvm::IRBuilderBase::CheerpTypeInfo(cast<GetElementPtrInst>(src)->getResultElementType()));
 }
 
+void StructMemFuncLowering::copyValue(IRBuilder<>* IRB, Type* type, Value* dst, Value* src, uint32_t align, SmallVector<Metadata*, 8>& aliasScopes, MDNode* aliasDomain)
+{
+	Instruction* element = IRB->CreateAlignedLoad(type, src, MaybeAlign(align));
+	MDNode* newAliasScope = NULL;
+	if(aliasDomain)
+	{
+		// This store can only alias the current element, but no other element
+		element->setMetadata(LLVMContext::MD_noalias, MDNode::get(IRB->getContext(), aliasScopes));
+	}
+	Instruction* store = IRB->CreateAlignedStore(element, dst, MaybeAlign(align));
+	if(aliasDomain)
+	{
+		MDBuilder MDB(IRB->getContext());
+		newAliasScope = MDB.createAnonymousAliasScope(aliasDomain, "MemCpy");
+		store->setMetadata(LLVMContext::MD_alias_scope, MDNode::get(IRB->getContext(), newAliasScope));
+		aliasScopes.emplace_back(newAliasScope);
+	}
+}
+
 void StructMemFuncLowering::recursiveCopy(IRBuilder<>* IRB, Value* baseDst, Value* baseSrc, Type* curType, Type* containingType,
 						Type* indexType, uint32_t baseAlign, SmallVector<Value*, 8>& indexes, SmallVector<Metadata*, 8>& aliasScopes, MDNode* aliasDomain)
 {
@@ -126,22 +145,22 @@ void StructMemFuncLowering::recursiveCopy(IRBuilder<>* IRB, Value* baseDst, Valu
 		Type* loadType = GetElementPtrInst::getIndexedType(containingType, indexes);
 		assert(loadType->getPointerTo(elementSrc->getType()->getPointerAddressSpace()) == elementSrc->getType());
 
-		Instruction* element = IRB->CreateAlignedLoad(loadType, elementSrc, MaybeAlign(baseAlign));
-		MDNode* newAliasScope = NULL;
-		if(aliasDomain)
-		{
-			// This store can only alias the current element, but no other element
-			element->setMetadata(LLVMContext::MD_noalias, MDNode::get(IRB->getContext(), aliasScopes));
-		}
-		Instruction* store = IRB->CreateAlignedStore(element, elementDst, MaybeAlign(baseAlign));
-		if(aliasDomain)
-		{
-			MDBuilder MDB(IRB->getContext());
-			newAliasScope = MDB.createAnonymousAliasScope(aliasDomain, "MemCpy");
-			store->setMetadata(LLVMContext::MD_alias_scope, MDNode::get(IRB->getContext(), newAliasScope));
-			aliasScopes.emplace_back(newAliasScope);
-		}
+		copyValue(IRB, loadType, elementDst, elementSrc, baseAlign, aliasScopes, aliasDomain);
 	}
+}
+
+Value* StructMemFuncLowering::expandResetVal(IRBuilder<>* IRB, Value* resetVal, IntegerType* IT)
+{
+	int bitWidth = IT->getBitWidth();
+	// We need to expand the resetVal 8-bit value to the right size
+	Value* expandedResetVal = IRB->CreateZExtOrTrunc(resetVal,IT);
+	Value* computedResetVal = expandedResetVal;
+	for(int i=8;i<bitWidth;i+=8)
+	{
+		computedResetVal=IRB->CreateShl(computedResetVal, 8);
+		computedResetVal=IRB->CreateOr(computedResetVal, expandedResetVal);
+	}
+	return computedResetVal;
 }
 
 void StructMemFuncLowering::recursiveReset(IRBuilder<>* IRB, Value* baseDst, Value* resetVal, Type* curType, Type* containingType,
@@ -196,15 +215,7 @@ void StructMemFuncLowering::recursiveReset(IRBuilder<>* IRB, Value* baseDst, Val
 	}
 	else if(IntegerType* IT=dyn_cast<IntegerType>(curType))
 	{
-		int bitWidth = IT->getBitWidth();
-		// We need to expand the resetVal 8-bit value to the right size
-		Value* expandedResetVal = IRB->CreateZExtOrTrunc(resetVal,IT);
-		Value* computedResetVal = expandedResetVal;
-		for(int i=8;i<bitWidth;i+=8)
-		{
-			computedResetVal=IRB->CreateShl(computedResetVal, 8);
-			computedResetVal=IRB->CreateOr(computedResetVal, expandedResetVal);
-		}
+		Value* computedResetVal = expandResetVal(IRB, resetVal, IT);
 		assert(containingType->getPointerTo(baseDst->getType()->getPointerAddressSpace()) == baseDst->getType());
 		Value* elementDst = IRB->CreateGEP(containingType, baseDst, indexes);
 		IRB->CreateAlignedStore(computedResetVal, elementDst, MaybeAlign(baseAlign));
