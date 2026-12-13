@@ -1071,6 +1071,14 @@ CheerpWriter::COMPILE_INSTRUCTION_FEEDBACK CheerpWriter::handleBuiltinCall(const
 		stream << namegen.getBuiltinName(NameGenerator::Builtin::STACKPTR);
 		return COMPILE_OK;
 	}
+	else if(intrinsicId==Intrinsic::frameaddress)
+	{
+		// There is no frame pointer, the address of the current frame is the stack pointer
+		if(!cast<ConstantInt>(*it)->isZero())
+			llvm::report_fatal_error("Cheerp: __builtin_frame_address is only supported for the current frame");
+		stream << namegen.getBuiltinName(NameGenerator::Builtin::STACKPTR);
+		return COMPILE_OK;
+	}
 	else if(intrinsicId==Intrinsic::stackrestore)
 	{
 		stream << namegen.getBuiltinName(NameGenerator::Builtin::STACKPTR) << "=";
