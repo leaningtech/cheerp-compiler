@@ -4599,7 +4599,7 @@ void CheerpWriter::compileLoad(const LoadInst& li, PARENT_PRIORITY parentPrio)
 void CheerpWriter::compileLoadElem(const LoadInst& li, Type* Ty, StructType* STy, POINTER_KIND ptrKind, POINTER_KIND loadKind, bool isOffset, Registerize::REGISTER_KIND regKind, uint32_t structElemIdx, bool asmjs, PARENT_PRIORITY parentPrio)
 {
 	const Value* ptrOp = li.getPointerOperand();
-	if (li.isAtomic())
+	if (needsAtomicAccess(li))
 	{
 		assert(!STy);
 		assert(!isOffset);
@@ -4816,7 +4816,7 @@ void CheerpWriter::compileStoreElem(const StoreInst& si, Type* Ty, StructType* S
 	const Value* ptrOp=si.getPointerOperand();
 	const Value* valOp=si.getValueOperand();
 	assert(ptrKind != CONSTANT);
-	if (si.isAtomic())
+	if (needsAtomicAccess(si))
 	{
 		assert(!STy);
 		assert(!isOffset);
