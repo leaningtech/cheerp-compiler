@@ -2509,6 +2509,13 @@ bool CheerpWasmWriter::compileInlineInstruction(WasmBuffer& code, const Instruct
 						// NOTE: No point in adding a return even if 'useTailCall' is true
 						return true;
 					}
+					case Intrinsic::frameaddress:
+					{
+						// There is no frame pointer, the address of the current frame is the stack pointer
+						if (!cast<ConstantInt>(ci.getOperand(0))->isZero())
+							llvm::report_fatal_error("Cheerp: __builtin_frame_address is only supported for the current frame");
+						[[fallthrough]];
+					}
 					case Intrinsic::stacksave:
 					{
 						encodeInst(WasmU32Opcode::GET_GLOBAL, STACK_TOP_GLOBAL, code);
