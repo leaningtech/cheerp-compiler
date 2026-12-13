@@ -163,6 +163,16 @@ bool isInlineable(const llvm::Instruction& I, const PointerAnalyzer& PA);
 // across one need to be stored there, see Registerize::isLiveAcrossCalls.
 bool callCanObserveFrame(const llvm::CallBase& CB);
 
+// A relaxed atomic access must be free of data races and promises no ordering with
+// other accesses. In linear memory a plain load or store is already like that, as on
+// native targets, while the atomic ones are always sequentially consistent and trap on
+// unaligned addresses
+template<class T>
+inline bool needsAtomicAccess(const T& I)
+{
+	return I.isAtomic() && llvm::isStrongerThanMonotonic(I.getOrdering());
+}
+
 // CheerpOS: Returns the cheerp_locals_stack intrinsic of the function, or null if there is no locals stack
 const llvm::Instruction* getLocalsStack(const llvm::Function& F);
 

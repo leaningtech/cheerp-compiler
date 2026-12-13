@@ -1834,7 +1834,7 @@ bool CheerpWasmWriter::isSignedLoad(const Value* V) const
 			return false;
 	}
 	// Wasm has no sign-extending atomic loads, the sign extension must be done explicitly
-	if(LI->isAtomic())
+	if(needsAtomicAccess(*LI))
 		return false;
 	// NOTE: load8_s/load16_s sign-extend from the access width, so narrower integers (e.g. i2) need explicit sign extension
 	if(!LI->getType()->isIntegerTy(8) && !LI->getType()->isIntegerTy(16))
@@ -2190,7 +2190,7 @@ void CheerpWasmWriter::compileLoad(WasmBuffer& code, const LoadInst& li, bool si
 			offset += elementOffset;
 		}
 		// 2) Load
-		encodeLoad(Ty, offset, li.getAlign(), code, signExtend, li.isAtomic());
+		encodeLoad(Ty, offset, li.getAlign(), code, signExtend, needsAtomicAccess(li));
 	}
 }
 
@@ -2238,7 +2238,7 @@ void CheerpWasmWriter::compileStore(WasmBuffer& code, const StoreInst& si)
 		}
 		// 3) Store
 		// When storing values with size less than 32-bit we need to truncate them
-		bool atomic = si.isAtomic();
+		bool atomic = needsAtomicAccess(si);
 		encodeStore(Ty, offset, si.getAlign(), code, atomic);
 	}
 }
