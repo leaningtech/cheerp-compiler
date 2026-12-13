@@ -246,6 +246,10 @@ public:
     LongDoubleWidth = LongDoubleAlign = 64;
     LongDoubleFormat = &llvm::APFloat::IEEEdouble();
     SizeType = UnsignedInt;
+    // Keep the pointer sized types consistent with size_t, as on other 32-bit targets.
+    // With the default (long) size_t and uintptr_t would be different types
+    PtrDiffType = SignedInt;
+    IntPtrType = SignedInt;
     // We define these as 32-bit for now, since AsmJS cannot handle 64-bit atomic operations currently.
     MaxAtomicPromoteWidth = MaxAtomicInlineWidth = 32;
 
