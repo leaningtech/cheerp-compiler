@@ -20,3 +20,6 @@ set(LIBCXX_ENABLE_NEW_DELETE_DEFINITIONS ON CACHE BOOL "")
 # function-local statics. It only applies to variables in linear memory.
 set(LIBCXX_ADDITIONAL_COMPILE_FLAGS "-fthreadsafe-statics" CACHE STRING "")
 set(LIBCXXABI_ADDITIONAL_COMPILE_FLAGS "-fthreadsafe-statics" CACHE STRING "")
+# musl has no __cxa_thread_atexit_impl, but the check for it passes: a link
+# without strict linking accepts an undefined symbol.
+set(LIBCXXABI_HAS_CXA_THREAD_ATEXIT_IMPL OFF CACHE BOOL "")
