@@ -6712,10 +6712,16 @@ void Clang::ConstructJob(Compilation &C, const JobAction &JA,
 
   // -fthreadsafe-static is default, except for MSVC compatibility versions less
   // than 19.
+  // Cheerp: only by default for programs with threads, which a CheerpOS
+  // program always is
+  bool CheerpWithoutThreads =
+      getToolChain().getTriple().isCheerp() &&
+      !getToolChain().getTriple().isCheerpOSStandalone() &&
+      !Args.hasArg(options::OPT_pthread);
   if (!Args.hasFlag(options::OPT_fthreadsafe_statics,
                     options::OPT_fno_threadsafe_statics,
                     !types::isOpenCL(InputType) &&
-                        (!IsWindowsMSVC || IsMSVC2015Compatible) && !getToolChain().getTriple().isCheerp()))
+                        (!IsWindowsMSVC || IsMSVC2015Compatible) && !CheerpWithoutThreads))
     CmdArgs.push_back("-fno-threadsafe-statics");
 
   // -fno-delayed-template-parsing is default, except when targeting MSVC.

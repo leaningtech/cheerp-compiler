@@ -2713,9 +2713,16 @@ void ItaniumCXXABI::EmitGuardedInit(CodeGenFunction &CGF,
                     (D.isLocalVarDecl() || NonTemplateInline) &&
                     !D.getTLSKind();
 
+  // Cheerp: only variables in linear memory can be shared between threads,
+  // genericjs ones keep their unsynchronized byte guard
+  bool cheerpSingleThreaded = !CGF.getTarget().isByteAddressable() &&
+                              var->getSection() != StringRef("asmjs");
+  if (cheerpSingleThreaded)
+    threadsafe = false;
+
   // If we have a global variable with internal linkage and thread-safe statics
   // are disabled, we can just let the guard variable be of type i8.
-  bool useInt8GuardVariable = (!threadsafe && var->hasInternalLinkage()) || !CGF.getTarget().isByteAddressable();
+  bool useInt8GuardVariable = (!threadsafe && var->hasInternalLinkage()) || cheerpSingleThreaded;
 
   llvm::IntegerType *guardTy;
   CharUnits guardAlignment;
@@ -2728,6 +2735,12 @@ void ItaniumCXXABI::EmitGuardedInit(CodeGenFunction &CGF,
     if (UseARMGuardVarABI) {
       guardTy = CGF.SizeTy;
       guardAlignment = CGF.getSizeAlign();
+    } else if (CGM.getLangOpts().Cheerp) {
+      // Cheerp: the guard is 32 bits, as __cxa_guard_acquire of our libc++abi
+      // takes it. The first byte is the initialization flag as in the generic
+      // ABI, the second belongs to the runtime.
+      guardTy = CGF.Int32Ty;
+      guardAlignment = CharUnits::fromQuantity(4);
     } else {
       guardTy = CGF.Int64Ty;
       guardAlignment = CharUnits::fromQuantity(
