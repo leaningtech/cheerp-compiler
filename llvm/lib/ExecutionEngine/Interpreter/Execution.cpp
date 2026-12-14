@@ -2175,15 +2175,21 @@ void Interpreter::visitAtomicRMWInst(AtomicRMWInst &I)
     case AtomicRMWInst::BinOp::And:   Result.IntVal = Orig.IntVal & Src2.IntVal; break;
     case AtomicRMWInst::BinOp::Or:    Result.IntVal = Orig.IntVal | Src2.IntVal; break;
     case AtomicRMWInst::BinOp::Xor:   Result.IntVal = Orig.IntVal ^ Src2.IntVal; break;
+    case AtomicRMWInst::BinOp::Nand:  Result.IntVal = ~(Orig.IntVal & Src2.IntVal); break;
+    case AtomicRMWInst::BinOp::Xchg:  Result.IntVal = Src2.IntVal; break;
+    case AtomicRMWInst::BinOp::Max:   Result.IntVal = APIntOps::smax(Orig.IntVal, Src2.IntVal); break;
+    case AtomicRMWInst::BinOp::Min:   Result.IntVal = APIntOps::smin(Orig.IntVal, Src2.IntVal); break;
+    case AtomicRMWInst::BinOp::UMax:  Result.IntVal = APIntOps::umax(Orig.IntVal, Src2.IntVal); break;
+    case AtomicRMWInst::BinOp::UMin:  Result.IntVal = APIntOps::umin(Orig.IntVal, Src2.IntVal); break;
   }
-  GenericValue Val = getOperandValue(I.getOperand(0), SF);
   StoreValueToMemory(Result, Ptr, I.getValOperand()->getType());
   if (StoreListener)
   {
     assert(ForPreExecute);
     StoreListener(GVTORP(Src1));
   }
-  SetValue(&I, Result, SF);
+  // The instruction gives the value that was in memory before the operation
+  SetValue(&I, Orig, SF);
 }
 
 void Interpreter::visitAtomicCmpXchgInst(AtomicCmpXchgInst &I)
