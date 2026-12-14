@@ -135,6 +135,17 @@ bool GlobalDepsAnalyzer::runOnModule( llvm::Module & module )
 			a.eraseFromParent();
 	}
 
+	if (!llcPass)
+	{
+		// A weak reference to a variable that nothing defines is null, as for the functions below.
+		// musl tests _DYNAMIC this way, which only a dynamically linked program has.
+		for (GlobalVariable& GV : module.globals())
+		{
+			if (GV.isDeclaration() && GV.hasExternalWeakLinkage())
+				GV.replaceAllUsesWith(ConstantPointerNull::get(GV.getType()));
+		}
+	}
+
 	std::vector<llvm::CallInst*> deleteList;
 	auto LibCallReplacer = [](Instruction *I, Value *With)
 	{
