@@ -224,10 +224,13 @@ bool GlobalDepsAnalyzer::runOnModule( llvm::Module & module )
 					if (calledFunc == nullptr)
 						continue;
 
-					if (Value* with = callSimplifier.optimizeCall(ci, Builder)) {
+					// NOTE: The simplifier does not keep a musttail call next to its return
+					if (!ci->isMustTailCall()) {
+						if (Value* with = callSimplifier.optimizeCall(ci, Builder)) {
 							ci->replaceAllUsesWith(with);
 							deleteList.push_back(ci);
 							continue;
+						}
 					}
 
 					if (Function* F = TypedBuiltinInstr::functionToLowerInto(*calledFunc, module))
