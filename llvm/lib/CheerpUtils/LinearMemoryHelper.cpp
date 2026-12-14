@@ -675,7 +675,8 @@ if (!functionTypeIndices.count(fTy)) { \
 	for (const Function* F : asmjsFunctions_)
 	{
 		const FunctionType* fTy = F->getFunctionType();
-		if (F->hasAddressTaken() || F->getName() == StringRef(wasmNullptrName)) {
+		bool isNullptr = F->getName() == StringRef(wasmNullptrName);
+		if (F->hasAddressTaken() || isNullptr) {
 			auto it = functionTables.find(fTy);
 			if (it == functionTables.end())
 			{
@@ -683,6 +684,10 @@ if (!functionTypeIndices.count(fTy)) { \
 				it = functionTables.emplace(fTy,FunctionTableInfo()).first;
 			}
 			it->second.functions.push_back(F);
+			// NOTE: CheerpOS takes 1 in the handler of rt_sigaction(2) as SIG_IGN, so __wasm_nullptr fills the
+			//       address 1 as well and no other function gets it
+			if (isCheerpOS && isNullptr)
+				it->second.functions.push_back(F);
 		}
 
 		functionIds.insert(std::make_pair(F, maxFunctionId++));
