@@ -61,6 +61,7 @@ private:
 	bool isStaticIndirectFunction(const llvm::Value* A);
 	bool isFunctionExternal(const llvm::Function* F);
 
+	void mergeTBAA(llvm::Function* F, llvm::Function* G);
 	void mergeTwoFunctions(llvm::Function* F, llvm::Function* G);
 
 	const llvm::DataLayout *DL;
