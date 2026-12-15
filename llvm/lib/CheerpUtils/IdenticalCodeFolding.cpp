@@ -241,7 +241,8 @@ bool IdenticalCodeFolding::equivalentBlock(const llvm::BasicBlock* A, const llvm
 // a fold runs for the callers of the other one too: two instantiations of a
 // template access their fields with the TBAA tags of two different types, and
 // the tags of one are wrong once it is inlined in a caller of the other. So we
-// only fold instructions that promise the same.
+// only fold instructions that promise the same, or whose promises
+// mergeTwoFunctions can weaken to what holds for both.
 bool IdenticalCodeFolding::hasSameMetadata(const llvm::Instruction* A, const llvm::Instruction* B)
 {
 	if (!A->hasMetadataOtherThanDebugLoc() && !B->hasMetadataOtherThanDebugLoc())
@@ -251,9 +252,12 @@ bool IdenticalCodeFolding::hasSameMetadata(const llvm::Instruction* A, const llv
 	// Alias scopes are made anew at every inlining, so they never compare equal and
 	// would stop the folding of most large functions: mergeTwoFunctions drops them
 	// from the function that survives instead.
+	// TBAA tags are the ones that differ between instantiations of a template: the
+	// function that survives gets the most generic tag of the two, see mergeTBAA.
 	auto isIgnored = [](unsigned kind) {
 		return kind == LLVMContext::MD_prof || kind == LLVMContext::MD_loop ||
-			kind == LLVMContext::MD_noalias || kind == LLVMContext::MD_alias_scope;
+			kind == LLVMContext::MD_noalias || kind == LLVMContext::MD_alias_scope ||
+			kind == LLVMContext::MD_tbaa;
 	};
 
 	// NOTE: Both lists are sorted by kind
@@ -1119,9 +1123,78 @@ bool IdenticalCodeFolding::runOnModule(llvm::Module& module)
 	return true;
 }
 
+// Give every access of G the most generic TBAA tag of its own and of the
+// matching access of F, which is none at all if the two types have nothing in
+// common: equivalence does not compare the tags, see hasSameMetadata, and G is
+// about to run for the callers of F.
+void IdenticalCodeFolding::mergeTBAA(Function* F, Function* G)
+{
+	// The instructions that can have a TBAA tag, with the blocks in the order
+	// of equivalentFunction()
+	auto AccessesInOrder = [this](Function& F, SmallVectorImpl<Instruction*>& accesses) {
+		SmallVector<BasicBlock*, 8> blocks;
+		SmallSet<BasicBlock*, 16> visited;
+		blocks.push_back(&F.getEntryBlock());
+		visited.insert(blocks[0]);
+		while (!blocks.empty()) {
+			BasicBlock* BB = blocks.pop_back_val();
+			for (Instruction& I : *BB) {
+				// One function may have more of these than the other
+				if (ignoreInstruction(&I))
+					continue;
+				// NOTE: The kinds that the verifier accepts a tag on
+				switch (I.getOpcode()) {
+					case Instruction::Load:
+					case Instruction::Store:
+					case Instruction::Call:
+					case Instruction::Invoke:
+					case Instruction::AtomicRMW:
+					case Instruction::AtomicCmpXchg:
+					case Instruction::VAArg:
+						accesses.push_back(&I);
+						break;
+					default:
+						break;
+				}
+			}
+			Instruction* term = BB->getTerminator();
+			for (unsigned i = 0, e = term->getNumSuccessors(); i != e; ++i) {
+				if (visited.insert(term->getSuccessor(i)).second)
+					blocks.push_back(term->getSuccessor(i));
+			}
+		}
+	};
+
+	// We pair the accesses alone, not every instruction as equivalentFunction()
+	// did: merging other functions since then may have added casts around the
+	// calls of F or G, which leaves the accesses where they were.
+	SmallVector<Instruction*, 16> accessesF, accessesG;
+	AccessesInOrder(*F, accessesF);
+	AccessesInOrder(*G, accessesG);
+	bool paired = accessesF.size() == accessesG.size();
+	for (size_t i = 0; paired && i < accessesF.size(); i++)
+		paired = accessesF[i]->getOpcode() == accessesG[i]->getOpcode();
+
+	if (!paired) {
+		// Not expected, but dropping every tag of G is always right
+		for (Instruction* I : accessesG)
+			I->setMetadata(LLVMContext::MD_tbaa, nullptr);
+		return;
+	}
+
+	for (size_t i = 0; i < accessesF.size(); i++) {
+		MDNode* tagF = accessesF[i]->getMetadata(LLVMContext::MD_tbaa);
+		MDNode* tagG = accessesG[i]->getMetadata(LLVMContext::MD_tbaa);
+		if (tagF != tagG)
+			accessesG[i]->setMetadata(LLVMContext::MD_tbaa, MDNode::getMostGenericTBAA(tagF, tagG));
+	}
+}
+
 // Merge two equivalent functions. Upon completion, function F is deleted.
 void IdenticalCodeFolding::mergeTwoFunctions(Function *F, Function *G) {
 	LLVM_DEBUG(dbgs() << "replace " << F->getName() << " with " << G->getName() << '\n');
+
+	mergeTBAA(F, G);
 
 	// Equivalence does not compare the alias scopes, see hasSameMetadata, so
 	// the ones of G promise nothing to the callers of F
