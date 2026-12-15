@@ -237,6 +237,34 @@ bool IdenticalCodeFolding::equivalentBlock(const llvm::BasicBlock* A, const llvm
 	return true;
 }
 
+// Metadata is a promise about the instruction, and the function that survives
+// a fold runs for the callers of the other one too: two instantiations of a
+// template access their fields with the TBAA tags of two different types, and
+// the tags of one are wrong once it is inlined in a caller of the other. So we
+// only fold instructions that promise the same.
+bool IdenticalCodeFolding::hasSameMetadata(const llvm::Instruction* A, const llvm::Instruction* B)
+{
+	if (!A->hasMetadataOtherThanDebugLoc() && !B->hasMetadataOtherThanDebugLoc())
+		return true;
+
+	// Branch weights and loop hints only guide the optimizer, either function's will do.
+	// Alias scopes are made anew at every inlining, so they never compare equal and
+	// would stop the folding of most large functions: mergeTwoFunctions drops them
+	// from the function that survives instead.
+	auto isIgnored = [](unsigned kind) {
+		return kind == LLVMContext::MD_prof || kind == LLVMContext::MD_loop ||
+			kind == LLVMContext::MD_noalias || kind == LLVMContext::MD_alias_scope;
+	};
+
+	// NOTE: Both lists are sorted by kind
+	SmallVector<std::pair<unsigned, MDNode*>, 4> metadataA, metadataB;
+	A->getAllMetadataOtherThanDebugLoc(metadataA);
+	B->getAllMetadataOtherThanDebugLoc(metadataB);
+	erase_if(metadataA, [&](const auto& md) { return isIgnored(md.first); });
+	erase_if(metadataB, [&](const auto& md) { return isIgnored(md.first); });
+	return metadataA == metadataB;
+}
+
 bool IdenticalCodeFolding::equivalentInstruction(const llvm::Instruction* A, const llvm::Instruction* B)
 {
 #if DEBUG_VERBOSE
@@ -254,6 +282,9 @@ bool IdenticalCodeFolding::equivalentInstruction(const llvm::Instruction* A, con
 	};
 
 	if (!A || !B || A->getOpcode() != B->getOpcode())
+		return CacheAndReturn(false);
+
+	if (!hasSameMetadata(A, B))
 		return CacheAndReturn(false);
 
 	switch(A->getOpcode())
@@ -1091,6 +1122,17 @@ bool IdenticalCodeFolding::runOnModule(llvm::Module& module)
 // Merge two equivalent functions. Upon completion, function F is deleted.
 void IdenticalCodeFolding::mergeTwoFunctions(Function *F, Function *G) {
 	LLVM_DEBUG(dbgs() << "replace " << F->getName() << " with " << G->getName() << '\n');
+
+	// Equivalence does not compare the alias scopes, see hasSameMetadata, so
+	// the ones of G promise nothing to the callers of F
+	for (BasicBlock& BB : *G) {
+		for (Instruction& I : BB) {
+			if (!I.hasMetadataOtherThanDebugLoc())
+				continue;
+			I.setMetadata(LLVMContext::MD_noalias, nullptr);
+			I.setMetadata(LLVMContext::MD_alias_scope, nullptr);
+		}
+	}
 
 	// NOTE: Different align and dereferenceable attributes are considered compatible, see equivalentAttributes.
 	//       G must keep the lowest of each to be sound for the callers of F.
