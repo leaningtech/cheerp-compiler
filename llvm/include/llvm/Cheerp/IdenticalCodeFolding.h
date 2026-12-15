@@ -51,6 +51,7 @@ private:
 	bool equivalentFunction(const llvm::Function* A, const llvm::Function* B);
 	bool equivalentBlock(const llvm::BasicBlock* A, const llvm::BasicBlock* B);
 	bool equivalentInstruction(const llvm::Instruction* A, const llvm::Instruction* B);
+	bool hasSameMetadata(const llvm::Instruction* A, const llvm::Instruction* B);
 	bool equivalentOperand(const llvm::Value* A, const llvm::Value* B);
 	bool equivalentConstant(const llvm::Constant* A, const llvm::Constant* B);
 	bool equivalentType(const llvm::Type* A, const llvm::Type* B);
