@@ -2501,25 +2501,66 @@ private:
     llvm_unreachable("No rewrite rule for this instruction!");
   }
 
-  bool visitGetElementPtrInst(GetElementPtrInst &GEPI) {
-    // This must be a GEP V,0,0,0,0 and we must remove some of the indexes
-    assert(GEPI.hasAllZeroIndices());
-    Value* Zero = GEPI.getOperand(1);
-    SmallVector<Value*, 4> newIndexes;
-    newIndexes.push_back(Zero);
-    Type* curType = NewAI.getAllocatedType();
-    Type* destType = GEPI.getSourceElementType();
-    while (curType!=destType) {
-      if (StructType* ST=dyn_cast<StructType>(curType))
-        curType = ST->getElementType(0);
+  /// Cheerp: How many times the first element must be taken to get from
+  /// \p Outer to \p Inner, or -1 if \p Inner is not nested at the start of
+  /// \p Outer.
+  static int getNestingDepth(Type *Outer, Type *Inner) {
+    int Depth = 0;
+    for (Type *Cur = Outer; Cur; ++Depth) {
+      if (Cur == Inner)
+        return Depth;
+      if (StructType *STy = dyn_cast<StructType>(Cur))
+        Cur = STy->getNumElements() ? STy->getElementType(0) : nullptr;
+      else if (ArrayType *ATy = dyn_cast<ArrayType>(Cur))
+        Cur = ATy->getElementType();
       else
-        curType = curType->getArrayElementType();
-      newIndexes.push_back(Zero);
+        Cur = nullptr;
     }
-    llvm::Instruction* newGEP = GetElementPtrInst::Create(NewAI.getAllocatedType(), GEPI.getOperand(0), newIndexes);
-    newGEP->takeName(&GEPI);
-    newGEP->insertAfter(&GEPI);
-    GEPI.replaceAllUsesWith(newGEP);
+    return -1;
+  }
+
+  /// Cheerp: A GEP with only zero indices whose pointer operand has changed
+  /// type and now points to the type of the new alloca (after a rewritten
+  /// PHI or select, or a cast to a base that became a no-op). The GEP stays
+  /// at the same address and must still arrive at its result type, from
+  /// where the pointer now starts.
+  bool visitGetElementPtrInst(GetElementPtrInst &GEPI) {
+    assert(GEPI.hasAllZeroIndices());
+    Value *Ptr = GEPI.getPointerOperand();
+    Type *NewTy = NewAI.getAllocatedType();
+    Type *SourceTy = GEPI.getSourceElementType();
+    // Levels the GEP goes down from its source type
+    int GEPDepth = GEPI.getNumIndices() - 1;
+    // Levels still to go down from the new type to the result type
+    int Remaining;
+    int NewTyDepth = getNestingDepth(SourceTy, NewTy);
+    if (NewTyDepth >= 0) {
+      // The pointer starts inside the old source type
+      Remaining = GEPDepth - NewTyDepth;
+    } else {
+      // The pointer starts outside of it
+      int SourceDepth = getNestingDepth(NewTy, SourceTy);
+      assert(SourceDepth >= 0 && "Unrelated types after a rewrite");
+      Remaining = SourceDepth + GEPDepth;
+    }
+
+    // A GEP that stops above the type of the new alloca has no value of its
+    // type to give. We do not expect one here: the fold of gep(select) and
+    // gep(phi) leaves only the GEPs that arrive at the scalar.
+    assert(Remaining >= 0 && "GEP to an aggregate around the new alloca");
+
+    Value *NewPtr = Ptr;
+    if (Remaining > 0) {
+      SmallVector<Value *, 4> NewIndexes(
+          Remaining + 1, ConstantInt::get(Type::getInt32Ty(GEPI.getContext()), 0));
+      GetElementPtrInst *NewGEP =
+          GetElementPtrInst::Create(NewTy, Ptr, NewIndexes);
+      NewGEP->setIsInBounds(GEPI.isInBounds());
+      NewGEP->takeName(&GEPI);
+      NewGEP->insertAfter(&GEPI);
+      NewPtr = NewGEP;
+    }
+    GEPI.replaceAllUsesWith(NewPtr);
     Pass.DeadInsts.push_back(&GEPI);
     return true;
   }
@@ -3446,11 +3487,16 @@ private:
       uint64_t Offset = NewBeginOffset - NewAllocaBeginOffset;
       for(unsigned i=0;i<PN.getNumIncomingValues();i++) {
         Value* oldValue = PN.getIncomingValue(i);
-        if (oldValue == OldPtr)
+        // The other operands point to what the old pointer did, the new
+        // alloca to its own type
+        Type* oldValueTy = Ty;
+        if (oldValue == OldPtr) {
           oldValue = &NewAI;
+          oldValueTy = NewAI.getAllocatedType();
+        }
         BasicBlock* incomingBB = PN.getIncomingBlock(i);
         IRB.SetInsertPoint(incomingBB, BasicBlock::iterator(incomingBB->getTerminator()));
-        Value* newValue = getAdjustedPtr(IRB, DL, oldValue, Ty,
+        Value* newValue = getAdjustedPtr(IRB, DL, oldValue, oldValueTy,
                                          APInt(DL.getPointerSizeInBits(), Offset), NewAI.getType(), NewAI.getAllocatedType(), Twine());
         PN.setOperand(i, newValue);
       }
@@ -3491,9 +3537,14 @@ private:
       uint64_t Offset = NewBeginOffset - NewAllocaBeginOffset;
       for(unsigned i=1;i<SI.getNumOperands();i++) {
         Value* oldValue = SI.getOperand(i);
-        if (oldValue == OldPtr)
+        // The other operands point to what the old pointer did, the new
+        // alloca to its own type
+        Type* oldValueTy = Ty;
+        if (oldValue == OldPtr) {
           oldValue = &NewAI;
-        Value* newValue = getAdjustedPtr(IRB, DL, oldValue, Ty,
+          oldValueTy = NewAI.getAllocatedType();
+        }
+        Value* newValue = getAdjustedPtr(IRB, DL, oldValue, oldValueTy,
                                          APInt(DL.getPointerSizeInBits(), Offset), NewAI.getType(), NewAI.getAllocatedType(), Twine());
         SI.setOperand(i, newValue);
       }
@@ -3773,6 +3824,18 @@ private:
     return false;
   }
 
+  // Cheerp: Erase the select or PHI of a folded GEP if that was its last
+  // user. Without byte addressable memory the slice rewriter may give a PHI
+  // or select another pointer type, when the type of the new alloca has no
+  // pointer of the old one. A dead select that still uses a rewritten one
+  // would then be left with operands of two types.
+  void eraseIfDeadAfterFold(Instruction *I) {
+    if (!I->use_empty())
+      return;
+    Visited.erase(I);
+    I->eraseFromParent();
+  }
+
   // Fold gep (select cond, ptr1, ptr2) => select cond, gep(ptr1), gep(ptr2)
   bool foldGEPSelect(GetElementPtrInst &GEPI) {
     if (!GEPI.hasAllConstantIndices())
@@ -3803,6 +3866,7 @@ private:
     Visited.erase(&GEPI);
     GEPI.replaceAllUsesWith(NSel);
     GEPI.eraseFromParent();
+    eraseIfDeadAfterFold(Sel);
     Instruction *NSelI = cast<Instruction>(NSel);
     Visited.insert(NSelI);
     enqueueUsers(*NSelI);
@@ -3859,6 +3923,7 @@ private:
     Visited.erase(&GEPI);
     GEPI.replaceAllUsesWith(NewPN);
     GEPI.eraseFromParent();
+    eraseIfDeadAfterFold(PHI);
     Visited.insert(NewPN);
     enqueueUsers(*NewPN);
 
