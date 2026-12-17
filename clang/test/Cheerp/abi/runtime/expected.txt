@@ -1,0 +1,24 @@
+int 42 42
+flt 3.75 dbl 3e+100 i64 4294967293
+bool 0 1 schar 127 widen 65530 enum 200 1
+ptr 20
+empty 42 5
+derived 30 nested 9
+two 2 1 uni 7 bitf 4 nontrivial 101 padded 5
+memptr 11 22
+fnptr 2 1002
+self 1 chain 1
+objptr 2 3
+modify 1005 5
+varargs 53
+pointers 2 8 0.75 78 4 102 30
+table 18
+virtual 18 10 27
+virtual 20 20 30
+memfn 12
+thunk 113
+lambda 31
+cross 7 6 16
+cross64 -15000000000
+crossptr 42 41
+holder 58
