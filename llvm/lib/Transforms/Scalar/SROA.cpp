@@ -2534,6 +2534,34 @@ private:
     return true;
   }
 
+  /// Cheerp: The type that the old pointer of a PHI or select points to, for
+  /// targets that cannot cast pointers. The offset of the slice does not say
+  /// it alone: several types start at the same offset of the old alloca, one
+  /// for each level of nesting ({ { T* } } at 0 is the struct, the inner
+  /// struct and T*), and getElementTypeAtOffset gives the outermost. That is
+  /// right while the old pointer is the alloca itself. Once
+  /// gep(select(a, b)) has been rewritten as select(gep(a), gep(b)) the
+  /// operands point to a nested element instead. The new alloca tells which
+  /// one: if its type is one of those nested at the offset and the old
+  /// pointer has the type of a pointer to it, the slice is that element.
+  Type *getOldPtrElementType() {
+    Type *Ty =
+        getElementTypeAtOffset(DL, OldAI.getAllocatedType(), BeginOffset);
+    if (OldPtr->getType() != NewAI.getType())
+      return Ty;
+    for (Type *Nested = Ty; Nested;) {
+      if (Nested == NewAI.getAllocatedType())
+        return Nested;
+      if (StructType *STy = dyn_cast<StructType>(Nested))
+        Nested = STy->getNumElements() ? STy->getElementType(0) : nullptr;
+      else if (ArrayType *ATy = dyn_cast<ArrayType>(Nested))
+        Nested = ATy->getElementType();
+      else
+        Nested = nullptr;
+    }
+    return Ty;
+  }
+
   Value *getNewAllocaSlicePtr(IRBuilderTy &IRB, Type *PointerTy, Type *ElementTy) {
     // Note that the offset computation can use BeginOffset or NewBeginOffset
     // interchangeably for unsplit slices.
@@ -3407,7 +3435,7 @@ private:
     // fully-rewritten alloca.
     bool inserted=PHIUsers.insert(&PN);
 
-    Type *Ty = getElementTypeAtOffset(DL, OldAI.getAllocatedType(), BeginOffset);
+    Type *Ty = getOldPtrElementType();
     Value *NewPtr = getNewAllocaSlicePtr(IRB, OldPtr->getType(), Ty);
     if(NewPtr) {
       // Replace the operands which were using the old pointer.
@@ -3448,7 +3476,7 @@ private:
     assert(BeginOffset >= NewAllocaBeginOffset && "Selects are unsplittable");
     assert(EndOffset <= NewAllocaEndOffset && "Selects are unsplittable");
 
-    Type *Ty = getElementTypeAtOffset(DL, OldAI.getAllocatedType(), BeginOffset);
+    Type *Ty = getOldPtrElementType();
     Value *NewPtr = getNewAllocaSlicePtr(IRB, OldPtr->getType(), Ty);
     if(NewPtr) {
       // Replace the operands which were using the old pointer.
