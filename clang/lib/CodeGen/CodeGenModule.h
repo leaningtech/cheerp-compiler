@@ -1176,6 +1176,12 @@ public:
   // Make sure that this type is translated.
   void UpdateCompletedType(const TagDecl *TD);
 
+  /// Cheerp: The function \p Fn of type \p FnTy as the address of an lvalue of
+  /// it, which is also the value of a pointer to it. With a class passed or
+  /// returned by value that is not the type of the function
+  /// (CodeGenTypes::GetCanonicalPointeeFunctionType), and \p Fn is cast.
+  llvm::Constant *GetFunctionAsPointee(llvm::Constant *Fn, QualType FnTy);
+
   llvm::Constant *getMemberPointerConstant(const UnaryOperator *e);
 
   /// Emit type info if type of an expression is a variably modified

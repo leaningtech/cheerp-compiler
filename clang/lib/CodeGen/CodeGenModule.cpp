@@ -984,6 +984,20 @@ void CodeGenModule::UpdateCompletedType(const TagDecl *TD) {
   Types.UpdateCompletedType(TD);
 }
 
+llvm::Constant *CodeGenModule::GetFunctionAsPointee(llvm::Constant *Fn,
+                                                    QualType FnTy) {
+  if (!getTriple().isCheerp())
+    return Fn;
+  llvm::Type *MemTy = Types.ConvertTypeForMem(FnTy);
+  auto *PtrTy = cast<llvm::PointerType>(Fn->getType());
+  // Not a function type: a placeholder for a type that cannot be converted
+  // yet, which upstream's code deals with.
+  if (!MemTy->isFunctionTy() || PtrTy->isOpaqueOrPointeeTypeMatches(MemTy))
+    return Fn;
+  return llvm::ConstantExpr::getBitCast(
+      Fn, MemTy->getPointerTo(PtrTy->getAddressSpace()));
+}
+
 void CodeGenModule::RefreshTypeCacheForClass(const CXXRecordDecl *RD) {
   // Make sure that this type is translated.
   Types.RefreshTypeCacheForClass(RD);
@@ -4875,7 +4889,11 @@ void CodeGenModule::EmitGlobalVarDefinition(const VarDecl *D,
 
     if(!getTarget().isByteAddressable() && !asmjs &&
          Initializer && llvm::ConstantExpr::classof(Initializer) &&
-         CodeGenFunction::hasScalarEvaluationKind(ASTTy))
+         CodeGenFunction::hasScalarEvaluationKind(ASTTy) &&
+         // The initializer of a reference is an lvalue, which is not what
+         // EmitScalarExpr takes: it would load the object, and it asserts on
+         // a function. The constant is all we have for it.
+         !ASTTy->isReferenceType())
     {
       // Try to generate the init code using CodeGenFunction emitter for scalars,
       // since it generates more type safe code.
