@@ -606,6 +606,9 @@ private:
   bool AppendBitField(const FieldDecl *Field, uint64_t FieldOffset,
                       llvm::ConstantInt *InitExpr, bool AllowOverwrite = false);
 
+  bool AppendUnnamedBitField(const FieldDecl *Field, uint64_t FieldOffset,
+                             bool AllowOverwrite);
+
   bool Build(InitListExpr *ILE, const RecordDecl *RD, bool AllowOverwrite);
   bool Build(const APValue &Val, const RecordDecl *RD, bool IsPrimaryBase,
              const CXXRecordDecl *VTableClass, CharUnits BaseOffset);
@@ -650,6 +653,18 @@ bool ConstStructBuilder::AppendBitField(
   return Builder.addBits(FieldValue,
                          CGM.getContext().toBits(StartOffset) + FieldOffset,
                          AllowOverwrite, llvm::isPowerOf2_32(Info.StorageSize) ? Info.StorageSize : CGM.getContext().getCharWidth());
+}
+
+bool ConstStructBuilder::AppendUnnamedBitField(const FieldDecl *Field,
+                                               uint64_t FieldOffset,
+                                               bool AllowOverwrite) {
+  if (!CGM.getTarget().getTriple().isCheerp() ||
+      Field->isZeroLengthBitField(CGM.getContext()))
+    return true;
+  llvm::ConstantInt *Zero = llvm::ConstantInt::get(
+      CGM.getLLVMContext(),
+      llvm::APInt(Field->getBitWidthValue(CGM.getContext()), 0));
+  return AppendBitField(Field, FieldOffset, Zero, AllowOverwrite);
 }
 
 static bool EmitDesignatedInitUpdater(ConstantEmitter &Emitter,
@@ -726,8 +741,16 @@ bool ConstStructBuilder::Build(InitListExpr *ILE, const RecordDecl *RD, bool All
       continue;
 
     // Don't emit anonymous bitfields.
-    if (Field->isUnnamedBitfield())
+    if (Field->isUnnamedBitfield()) {
+      // Cheerp: Upstream leaves anonymous bitfields to padding bytes, but the
+      // type of the struct has an integer for their storage. The constant
+      // must match that type on genericjs, and we do the same in linear
+      // memory to keep the output uniform. Zero bits do the job.
+      if (!AppendUnnamedBitField(Field, Layout.getFieldOffset(FieldNo),
+                                 AllowOverwrite))
+        return false;
       continue;
+    }
 
     // Cheerp: a zero-sized field ([[no_unique_address]] of an empty type) has
     // no LLVM field, it is skipped below
@@ -889,7 +912,15 @@ bool ConstStructBuilder::Build(const APValue &Val, const RecordDecl *RD,
       continue;
 
     // Don't emit anonymous bitfields or zero-sized fields.
-    if (Field->isUnnamedBitfield() || Field->isZeroSize(CGM.getContext()))
+    if (Field->isUnnamedBitfield()) {
+      // Cheerp: Emit zero bits, see the InitListExpr case
+      if (!AppendUnnamedBitField(*Field,
+                                 Layout.getFieldOffset(FieldNo) + OffsetBits,
+                                 AllowOverwrite))
+        return false;
+      continue;
+    }
+    if (Field->isZeroSize(CGM.getContext()))
       continue;
 
     // Emit the value of the initializer.
