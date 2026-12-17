@@ -115,7 +115,8 @@ public:
   bool add(llvm::Constant *C, CharUnits Offset, bool AllowOverwrite);
 
   /// Update or overwrite the bits starting at \p OffsetInBits with \p Bits.
-  bool addBits(llvm::APInt Bits, uint64_t OffsetInBits, bool AllowOverwrite, uint32_t FieldWidth);
+  bool addBits(llvm::APInt Bits, uint64_t OffsetInBits, bool AllowOverwrite,
+               uint32_t FieldWidth, uint64_t StorageOffsetInBits);
 
   /// Attempt to condense the value starting at \p Offset to a constant of type
   /// \p DesiredTy.
@@ -178,13 +179,19 @@ bool ConstantAggregateBuilder::add(llvm::Constant *C, CharUnits Offset,
 }
 
 bool ConstantAggregateBuilder::addBits(llvm::APInt Bits, uint64_t OffsetInBits,
-                              bool AllowOverwrite, uint32_t FieldWidth) {
+                              bool AllowOverwrite, uint32_t FieldWidth,
+                              uint64_t StorageOffsetInBits) {
   const ASTContext &Context = CGM.getContext();
   const uint64_t CharWidth = FieldWidth;
 
   // Offset of where we want the first bit to go within the bits of the
   // current char.
-  unsigned OffsetWithinChar = OffsetInBits % CharWidth;
+  // Cheerp: We emit the whole storage unit of a bitfield as one integer, so
+  // a "char" here is the unit. Structs are packed on genericjs and the unit
+  // can start at any byte (after a char member, for example), so we cannot
+  // assume it is aligned to its size and count from where it starts.
+  assert(OffsetInBits >= StorageOffsetInBits);
+  unsigned OffsetWithinChar = (OffsetInBits - StorageOffsetInBits) % CharWidth;
 
   CharUnits FieldCharUnits = Context.toCharUnitsFromBits(FieldWidth);
 
@@ -650,9 +657,20 @@ bool ConstStructBuilder::AppendBitField(
   if (Info.Size < FieldValue.getBitWidth())
     FieldValue = FieldValue.trunc(Info.Size);
 
-  return Builder.addBits(FieldValue,
-                         CGM.getContext().toBits(StartOffset) + FieldOffset,
-                         AllowOverwrite, llvm::isPowerOf2_32(Info.StorageSize) ? Info.StorageSize : CGM.getContext().getCharWidth());
+  // Cheerp: Compute where the storage unit starts. Info.StorageOffset is
+  // relative to the record of the field, while FieldOffset may be relative to
+  // a derived class, so we go through the offset of the field in its record.
+  // NOTE: Info.Offset would be simpler, but it counts from the other end of
+  //       the unit on big endian targets
+  const ASTRecordLayout &Layout =
+      CGM.getContext().getASTRecordLayout(Field->getParent());
+  uint64_t OffsetInBits = CGM.getContext().toBits(StartOffset) + FieldOffset;
+  uint64_t StorageOffsetInBits =
+      OffsetInBits - Layout.getFieldOffset(Field->getFieldIndex()) +
+      CGM.getContext().toBits(Info.StorageOffset);
+  return Builder.addBits(FieldValue, OffsetInBits, AllowOverwrite,
+                         llvm::isPowerOf2_32(Info.StorageSize) ? Info.StorageSize : CGM.getContext().getCharWidth(),
+                         StorageOffsetInBits);
 }
 
 bool ConstStructBuilder::AppendUnnamedBitField(const FieldDecl *Field,
