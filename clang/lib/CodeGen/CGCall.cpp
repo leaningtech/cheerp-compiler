@@ -203,26 +203,31 @@ CodeGenTypes::arrangeFreeFunctionType(CanQual<FunctionProtoType> FTP) {
                                    FTP);
 }
 
-/// Cheerp: The LLVM type that GetFunctionType makes from the arrangement of
-/// arrangeFreeFunctionType, without the arrangement, which needs the classes
-/// passed or returned by value to be complete. Possible if the ABI can
-/// classify every type for the LLVM type alone
-/// (ABIInfo::classifyForFunctionType). Returns nullptr otherwise. The
-/// CGFunctionInfo is a temporary one, never in FunctionInfos.
+/// Cheerp: An LLVM type for the function type \p FT that does not need the
+/// arrangement, and so not the layout of the classes passed or returned by
+/// value, which may be incomplete. Possible if the ABI can classify every
+/// type for that purpose (ABIInfo::classifyForFunctionType). Returns nullptr
+/// otherwise. This is the pointee of pointers to functions; it is the type
+/// that GetFunctionType makes from the arrangement only if no class is
+/// involved. The CGFunctionInfo is a temporary one, never in FunctionInfos.
 llvm::FunctionType *
-CodeGenTypes::GetFunctionTypeWithoutArrangement(CanQual<FunctionProtoType> FTP) {
-  unsigned CC = ClangCallConvToLLVMCallConv(FTP->getExtInfo().getCC());
+CodeGenTypes::GetFunctionTypeWithoutArrangement(CanQual<FunctionType> FT) {
+  unsigned CC = ClangCallConvToLLVMCallConv(FT->getExtInfo().getCC());
   if (CC == llvm::CallingConv::SPIR_KERNEL ||
-      FTP->getExtInfo().getCC() == CC_Swift ||
-      FTP->getExtInfo().getCC() == CC_SwiftAsync)
+      FT->getExtInfo().getCC() == CC_Swift ||
+      FT->getExtInfo().getCC() == CC_SwiftAsync)
     return nullptr;
   SmallVector<CanQualType, 16> argTypes;
   SmallVector<FunctionProtoType::ExtParameterInfo, 16> paramInfos;
-  RequiredArgs Required = RequiredArgs::forPrototypePlus(FTP, 0);
-  appendParameterTypes(*this, argTypes, paramInfos, FTP);
+  // As arrangeFreeFunctionType: a function without a prototype is variadic.
+  RequiredArgs Required(0);
+  if (CanQual<FunctionProtoType> FTP = FT.getAs<FunctionProtoType>()) {
+    Required = RequiredArgs::forPrototypePlus(FTP, 0);
+    appendParameterTypes(*this, argTypes, paramInfos, FTP);
+  }
   std::unique_ptr<CGFunctionInfo> FI(CGFunctionInfo::create(
-      CC, /*instanceMethod=*/false, /*chainCall=*/false, FTP->getExtInfo(),
-      paramInfos, FTP->getReturnType().getUnqualifiedType(), argTypes,
+      CC, /*instanceMethod=*/false, /*chainCall=*/false, FT->getExtInfo(),
+      paramInfos, FT->getReturnType().getUnqualifiedType(), argTypes,
       Required));
 
   // As computeInfo and arrangeLLVMFunctionInfo would.
@@ -4835,7 +4840,10 @@ RValue CodeGenFunction::EmitCall(const CGFunctionInfo &CallInfo,
     else {
       llvm::PointerType *PtrTy =
           llvm::cast<llvm::PointerType>(Callee.getFunctionPointer()->getType());
-      assert(PtrTy->isOpaqueOrPointeeTypeMatches(IRFuncTy));
+      // Cheerp: A pointer to a function with classes by value does not have
+      // the type of the function, and is cast below.
+      assert(PtrTy->isOpaqueOrPointeeTypeMatches(IRFuncTy) ||
+             getTarget().getTriple().isCheerp());
     }
   }
 #endif
@@ -5257,6 +5265,17 @@ RValue CodeGenFunction::EmitCall(const CGFunctionInfo &CallInfo,
 
   const CGCallee &ConcreteCallee = Callee.prepareConcreteCallee(*this);
   llvm::Value *CalleePtr = ConcreteCallee.getFunctionPointer();
+
+  // Cheerp: The pointee of a pointer to a function with classes by value
+  // passes every class indirectly, whatever the calling convention does
+  // (CodeGenTypes::GetCanonicalPointeeFunctionType). Call with the type of
+  // the convention.
+  if (getTarget().getTriple().isCheerp() && !ArgMemory.isValid()) {
+    auto *CalleePtrTy = cast<llvm::PointerType>(CalleePtr->getType());
+    if (!CalleePtrTy->isOpaqueOrPointeeTypeMatches(IRFuncTy))
+      CalleePtr = Builder.CreateBitCast(
+          CalleePtr, IRFuncTy->getPointerTo(CalleePtrTy->getAddressSpace()));
+  }
 
   // If we're using inalloca, set up that argument.
   if (ArgMemory.isValid()) {

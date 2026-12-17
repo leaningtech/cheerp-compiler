@@ -69,10 +69,13 @@ namespace CodeGen {
 
     virtual void computeInfo(CodeGen::CGFunctionInfo &FI) const = 0;
 
-    /// Cheerp: Classify a parameter or return type for the LLVM type of a
-    /// function only, also when the type is incomplete, in \p AI. Only what
-    /// GetFunctionType reads must be right, not what gives attributes, such
-    /// as the alignment. Returns false if the target cannot tell.
+    /// Cheerp: Classify a parameter or return type for the pointee of a
+    /// pointer to a function (CodeGenTypes::GetFunctionTypeWithoutArrangement),
+    /// in \p AI. The answer must not depend on the layout of a class, which
+    /// may be incomplete, so this is not always how the calling convention
+    /// classifies the type. Only what GetFunctionType reads must be set, not
+    /// what gives attributes, such as the alignment. Returns false if the
+    /// target cannot tell.
     virtual bool classifyForFunctionType(QualType Ty, bool IsReturn,
                                          CodeGen::ABIArgInfo &AI) const {
       return false;

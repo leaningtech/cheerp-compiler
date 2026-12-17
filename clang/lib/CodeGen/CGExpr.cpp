@@ -2643,8 +2643,10 @@ static LValue EmitFunctionDeclLValue(CodeGenFunction &CGF, const Expr *E,
   llvm::Constant *V = EmitFunctionDeclPointer(CGF.CGM, GD);
   // The address must point to what a function type is in memory, which is
   // not always the type the function was declared with: with an incomplete
-  // class by value the declaration has a placeholder type, and pointers to
-  // it do not (ConvertTypeForMem).
+  // class by value the declaration has a placeholder type, and on Cheerp a
+  // pointer to a function with a class by value points to the type that does
+  // not depend on the layout of the class (ConvertTypeForMem). Direct calls
+  // do not come through here, they use the function.
   llvm::Type *PtrTy = CGF.ConvertTypeForMem(E->getType())
                           ->getPointerTo(V->getType()->getPointerAddressSpace());
   if (V->getType() != PtrTy)

@@ -109,7 +109,8 @@ class CodeGenTypes {
   llvm::Type *ConvertFunctionTypeInternal(QualType FT);
   llvm::Type *ConvertPointeeFunctionType(QualType FT);
   llvm::FunctionType *
-  GetFunctionTypeWithoutArrangement(CanQual<FunctionProtoType> FTP);
+  GetFunctionTypeWithoutArrangement(CanQual<FunctionType> FT);
+  llvm::FunctionType *GetCanonicalPointeeFunctionType(QualType FT);
 
 public:
   CodeGenTypes(CodeGenModule &cgm);
