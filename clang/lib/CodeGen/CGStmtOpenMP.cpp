@@ -26,6 +26,7 @@
 #include "clang/Basic/PrettyStackTrace.h"
 #include "llvm/ADT/SmallSet.h"
 #include "llvm/BinaryFormat/Dwarf.h"
+#include "llvm/Cheerp/AddressSpaces.h"
 #include "llvm/Frontend/OpenMP/OMPConstants.h"
 #include "llvm/Frontend/OpenMP/OMPIRBuilder.h"
 #include "llvm/IR/Constants.h"
@@ -514,9 +515,14 @@ static llvm::Function *emitOutlinedFunctionPrologue(
       CGM.getTypes().arrangeBuiltinFunctionDeclaration(Ctx.VoidTy, TargetArgs);
   llvm::FunctionType *FuncLLVMTy = CGM.getTypes().GetFunctionType(FuncInfo);
 
+  unsigned AS = CGM.getDataLayout().getProgramAddressSpace();
+  // CHEERP: NOTE: an outlined function is in the section of the function it
+  // was outlined from
+  if (CGM.getLangOpts().Cheerp)
+    AS = cheerp::getCheerpFunctionASForSection(FuncInfo.isAsmJS());
   auto *F =
       llvm::Function::Create(FuncLLVMTy, llvm::GlobalValue::InternalLinkage,
-                             FO.FunctionName, &CGM.getModule());
+                             AS, FO.FunctionName, &CGM.getModule());
   CGM.SetInternalFunctionAttributes(CD, F, FuncInfo);
   if (CD->isNothrow())
     F->setDoesNotThrow();
@@ -528,6 +534,8 @@ static llvm::Function *emitOutlinedFunctionPrologue(
     F->addFnAttr(llvm::Attribute::AlwaysInline);
   }
 
+  if (CGM.getLangOpts().Cheerp && FuncInfo.isAsmJS())
+    F->setSection("asmjs");
   // Generate the function.
   CGF.StartFunction(CD, Ctx.VoidTy, F, FuncInfo, TargetArgs,
                     FO.UIntPtrCastRequired ? FO.Loc : FO.S->getBeginLoc(),

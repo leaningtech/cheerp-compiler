@@ -13416,6 +13416,8 @@ private:
 public:
   // CHEERP: Inject asmjs/genericjs attribute if required, optionally using inheritFrom's one
   void MaybeInjectCheerpModeAttr(Decl* D, const Decl* inheritFrom = nullptr);
+  /// Gives D the section of the runtime library: the default one of the target.
+  void InjectCheerpDefaultModeAttr(Decl *D);
   // Used by C++ template instantiation.
   ExprResult SemaBuiltinShuffleVector(CallExpr *TheCall);
   ExprResult SemaConvertVectorExpr(Expr *E, TypeSourceInfo *TInfo,

@@ -19,6 +19,7 @@
 #include "clang/Basic/CodeGenOptions.h"
 #include "clang/CodeGen/CGFunctionInfo.h"
 #include "clang/CodeGen/ConstantInitBuilder.h"
+#include "llvm/Cheerp/Utility.h"
 #include "llvm/IR/IntrinsicInst.h"
 #include "llvm/Support/Format.h"
 #include "llvm/Transforms/Utils/Cloning.h"
@@ -372,7 +373,7 @@ void CodeGenFunction::EmitCallAndReturnForThunk(llvm::FunctionCallee Callee,
 
 #ifndef NDEBUG
   const CGFunctionInfo &CallFnInfo = CGM.getTypes().arrangeCXXMethodCall(
-      CallArgs, FPT, RequiredArgs::forPrototypePlus(FPT, 1), PrefixArgs);
+      CallArgs, FPT, RequiredArgs::forPrototypePlus(FPT, 1), PrefixArgs, MD->hasAttr<AsmJSAttr>());
   assert(CallFnInfo.getRegParm() == CurFnInfo->getRegParm() &&
          CallFnInfo.isNoReturn() == CurFnInfo->isNoReturn() &&
          CallFnInfo.getCallingConvention() == CurFnInfo->getCallingConvention());
@@ -813,8 +814,14 @@ void CodeGenVTables::addVTableComponent(ConstantAggregateBuilderBase &builder,
       useRelativeLayout() ? AddRelativeLayoutOffset : AddPointerLayoutOffset;
 
   bool asmjs = LayoutClass->hasAttr<AsmJSAttr>();
-
-  llvm::PointerType* elemType = CGM.getTarget().isByteAddressable() ? CGM.Int8PtrTy : llvm::FunctionType::get( CGM.Int32Ty, true )->getPointerTo();
+  llvm::PointerType* elemType = CGM.Int8PtrTy;
+  llvm::PointerType* rttiType = CGM.Int8PtrTy;
+  if (CGM.getLangOpts().Cheerp) {
+    unsigned FuncAS = cheerp::getCheerpFunctionASForSection(asmjs);
+    elemType = llvm::FunctionType::get(CGM.Int32Ty, true)->getPointerTo(FuncAS);
+    // NOTE: type infos sit in the default AS of the target, whatever the class
+    rttiType = CGM.getTypes().GetTypeInfoType()->getPointerTo(CGM.DefaultAS);
+  }
 
   switch (component.getKind()) {
   case VTableComponent::CK_VCallOffset:
@@ -850,7 +857,7 @@ void CodeGenVTables::addVTableComponent(ConstantAggregateBuilderBase &builder,
                                   vtableHasLocalLinkage,
                                   /*isCompleteDtor=*/false);
     else
-      return builder.add(llvm::ConstantExpr::getBitCast(rtti, CGM.getTarget().isByteAddressable() ? CGM.Int8PtrTy : CGM.getTypes().GetTypeInfoType()->getPointerTo()));
+      return builder.add(llvm::ConstantExpr::getBitCast(rtti, rttiType));
 
   case VTableComponent::CK_FunctionPointer:
   case VTableComponent::CK_CompleteDtorPointer:
@@ -873,6 +880,7 @@ void CodeGenVTables::addVTableComponent(ConstantAggregateBuilderBase &builder,
       // Method is acceptable, continue processing as usual.
     }
 
+    bool asmjs = cast<CXXMethodDecl>(GD.getDecl())->getParent()->hasAttr<AsmJSAttr>();
     auto getSpecialVirtualFn = [&](StringRef name) -> llvm::Constant * {
       // FIXME(PR43094): When merging comdat groups, lld can select a local
       // symbol as the signature symbol even though it cannot be accessed
@@ -891,8 +899,12 @@ void CodeGenVTables::addVTableComponent(ConstantAggregateBuilderBase &builder,
         return llvm::ConstantPointerNull::get(CGM.Int8PtrTy);
       llvm::FunctionType *fnTy =
           llvm::FunctionType::get(CGM.VoidTy, /*isVarArg=*/false);
+      unsigned AS = 0;
+      if (CGM.getLangOpts().Cheerp) {
+        AS = cheerp::getCheerpFunctionASForSection(asmjs);
+      }
       llvm::Constant *fn = cast<llvm::Constant>(
-          CGM.CreateRuntimeFunction(fnTy, name).getCallee());
+          CGM.CreateRuntimeFunction(fnTy, name, llvm::AttributeList(), false, false, AS).getCallee());
       if (auto f = dyn_cast<llvm::Function>(fn))
         f->setUnnamedAddr(llvm::GlobalValue::UnnamedAddr::Global);
       return fn;
@@ -919,7 +931,6 @@ void CodeGenVTables::addVTableComponent(ConstantAggregateBuilderBase &builder,
                layout.vtable_thunks()[nextVTableThunkIndex].first == componentIndex) {
       auto thunkInfo = layout.vtable_thunks()[nextVTableThunkIndex].second;
 
-      bool asmjs = cast<CXXMethodDecl>(GD.getDecl())->getParent()->hasAttr<AsmJSAttr>();
       if (!CGM.getTarget().isByteAddressable() && !asmjs) {
         // Override the non virtual offset in bytes with the topological offset
         // TODO: Really move topological offset logic in AST
@@ -1098,7 +1109,8 @@ llvm::GlobalVariable *CodeGenVTables::GenerateConstructionVTable(
 
   // Create the variable that will hold the construction vtable.
   llvm::GlobalVariable *VTable =
-      CGM.CreateOrReplaceCXXRuntimeVariable(Name, VTType, Linkage, Align);
+      CGM.CreateOrReplaceCXXRuntimeVariable(Name, VTType, Linkage, Align,
+                                            CGM.getContext().getCheerpTypeAddressSpace(RD));
 
   // V-tables are always unnamed_addr.
   VTable->setUnnamedAddr(llvm::GlobalValue::UnnamedAddr::Global);
@@ -1567,7 +1579,11 @@ llvm::Type* CodeGenTypes::GetVTableSubObjectType(CodeGenModule& CGM,
   }
 
   llvm::Type* OffsetTy = CGM.getTypes().ConvertType(CGM.getContext().getPointerDiffType());
-  llvm::Type* FuncPtrTy = llvm::FunctionType::get( CGM.Int32Ty, true )->getPointerTo();
+  unsigned FuncAS = 0;
+  if (CGM.getLangOpts().Cheerp) {
+    FuncAS = cheerp::getCheerpFunctionASForSection(asmjs);
+  }
+  llvm::Type* FuncPtrTy = llvm::FunctionType::get( CGM.Int32Ty, true )->getPointerTo(FuncAS);
   llvm::SmallVector<llvm::Type*, 16> VTableTypes;
 
   for (auto C = begin; C!= end; C++) {
@@ -1578,7 +1594,7 @@ llvm::Type* CodeGenTypes::GetVTableSubObjectType(CodeGenModule& CGM,
       VTableTypes.push_back(OffsetTy);
       break;
     case VTableComponent::CK_RTTI:
-      VTableTypes.push_back(CGM.getTypes().GetTypeInfoType()->getPointerTo());
+      VTableTypes.push_back(CGM.getTypes().GetTypeInfoType()->getPointerTo(CGM.DefaultAS));
       break;
     case VTableComponent::CK_FunctionPointer:
     case VTableComponent::CK_CompleteDtorPointer:
@@ -1633,9 +1649,13 @@ llvm::Type* CodeGenTypes::GetSecondaryVTableType(const CXXRecordDecl* RD) {
 
 llvm::Type* CodeGenTypes::GetBasicVTableType(uint32_t virtualMethodsCount, bool asmjs)
 {
+  unsigned FuncAS = 0;
+  if (CGM.getLangOpts().Cheerp) {
+    FuncAS = cheerp::getCheerpFunctionASForSection(asmjs);
+  }
   llvm::SmallVector<llvm::Type*, 16> VTableTypes;
   llvm::Type* OffsetTy = CGM.getTypes().ConvertType(CGM.getContext().getPointerDiffType());
-  llvm::Type* FuncPtrTy = llvm::FunctionType::get( CGM.Int32Ty, true )->getPointerTo();
+  llvm::Type* FuncPtrTy = llvm::FunctionType::get( CGM.Int32Ty, true )->getPointerTo(FuncAS);
 
   if (asmjs)
   {
@@ -1644,7 +1664,7 @@ llvm::Type* CodeGenTypes::GetBasicVTableType(uint32_t virtualMethodsCount, bool 
   }
 
   // RTTI
-  VTableTypes.push_back(GetTypeInfoType()->getPointerTo());
+  VTableTypes.push_back(GetTypeInfoType()->getPointerTo(CGM.DefaultAS));
 
   // Virtual functions
   for(uint32_t j=0;j<virtualMethodsCount;j++)

@@ -527,14 +527,10 @@ llvm::Value *TargetCodeGenInfo::performAddrSpaceCast(
   // space, an address space conversion may end up as a bitcast.
   if (auto *C = dyn_cast<llvm::Constant>(Src))
     return performAddrSpaceCast(CGF.CGM, C, SrcAddr, DestAddr, DestTy);
-  if (CGF.getLangOpts().Cheerp && ElemTy &&
-      (SrcAddr == LangAS::cheerp_bytelayout || SrcAddr == LangAS::cheerp_wasm) &&
-      DestAddr == LangAS::cheerp_genericjs) {
-    auto* F = CGF.CGM.getIntrinsic(llvm::Intrinsic::cheerp_typed_ptrcast, {DestTy, Src->getType()});
-    llvm::CallBase* CB = CGF.Builder.CreateCall(F, {Src}, Src->hasName()? Src->getName() + ".ascast" : "");
-    CB->addRetAttr(llvm::Attribute::get(CB->getContext(), llvm::Attribute::ElementType, ElemTy));
-    return CB;
-  }
+  if (CGF.getLangOpts().Cheerp && Src->getType()->isPointerTy() &&
+      DestTy->isPointerTy())
+    return CGF.EmitCheerpAddrSpaceConversion(Src, DestTy, ElemTy,
+                                             SourceLocation());
   // Try to preserve the source's name to make IR more readable.
   return CGF.Builder.CreatePointerBitCastOrAddrSpaceCast(
       Src, DestTy, Src->hasName() ? Src->getName() + ".ascast" : "");
@@ -10223,6 +10219,7 @@ public:
     if (Ty->isVoidType() || !Ty->isIncompleteType()) {
       // The C++ ABI only makes more classes indirect (computeInfo).
       AI = IsReturn ? classifyReturnType(Ty) : classifyArgumentType(Ty);
+      setIndirectAddrSpace(AI, Ty, CGT.isAsmJS());
       return true;
     }
     // Any other aggregate is indirect, whatever its layout: the layout only
@@ -10230,10 +10227,17 @@ public:
     if (!Ty->isRecordType() || (IsReturn && isReturnedDirectly(Ty)))
       return false;
     AI = ABIArgInfo::getIndirect(CharUnits::One());
+    setIndirectAddrSpace(AI, Ty, CGT.isAsmJS());
     return true;
   }
 
 private:
+  // NOTE: an indirect value is passed in the address space of its type
+  void setIndirectAddrSpace(ABIArgInfo &AI, QualType Ty, bool AsmJS) const {
+    if (AI.isIndirect())
+      AI.setIndirectAddrSpace(
+          getContext().getCheerpTypeTargetAddressSpace(Ty, AsmJS));
+  }
   static bool isReturnedDirectly(QualType RetTy) {
     if(auto* RT = RetTy->getAsStructureType()) {
       if(auto* RD = RT->getAsCXXRecordDecl()) {
@@ -10258,8 +10262,11 @@ private:
   void computeInfo(CGFunctionInfo &FI) const override {
     if (!getCXXABI().classifyReturnType(FI))
       FI.getReturnInfo() = classifyReturnType(FI.getReturnType());
-    for (auto &Arg : FI.arguments())
+    setIndirectAddrSpace(FI.getReturnInfo(), FI.getReturnType(), FI.isAsmJS());
+    for (auto &Arg : FI.arguments()) {
       Arg.info = classifyArgumentType(Arg.type);
+      setIndirectAddrSpace(Arg.info, Arg.type, FI.isAsmJS());
+    }
   }
 };
 
@@ -10282,6 +10289,11 @@ public:
     if(Ty->isIntegerTy() || Ty->isFloatingPointTy() || (Ty->isPointerTy() && cheerp::TypeSupport::isClientPtrType(cast<llvm::PointerType>(Ty))))
       return Ty;
     return nullptr;
+  }
+
+  LangAS getAddrSpaceOfCxaAtexitPtrParam() const override {
+    return this->getABIInfo().getTarget().getTriple().isCheerpWasm()?
+      LangAS::cheerp_wasm : LangAS::cheerp_genericjs;
   }
 
 };

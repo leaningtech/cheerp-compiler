@@ -493,7 +493,7 @@ void TargetInfo::adjust(DiagnosticsEngine &Diags, LangOptions &Opts) {
     MaxBitIntWidth = Opts.MaxBitIntWidth;
 
   Opts.Cheerp = getTriple().isCheerp() &&
-                !(Opts.CUDA || Opts.OpenCL || Opts.HLSL || Opts.isSYCL());
+                !(Opts.CUDA || Opts.OpenCL || Opts.HLSL || Opts.isSYCL() || Opts.Blocks);
 }
 
 bool TargetInfo::initFeatureMap(

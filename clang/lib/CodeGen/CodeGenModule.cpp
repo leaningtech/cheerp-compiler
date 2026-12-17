@@ -55,6 +55,7 @@
 #include "llvm/ADT/StringSwitch.h"
 #include "llvm/ADT/Triple.h"
 #include "llvm/Analysis/TargetLibraryInfo.h"
+#include "llvm/Cheerp/Utility.h"
 #include "llvm/Frontend/OpenMP/OMPIRBuilder.h"
 #include "llvm/IR/CallingConv.h"
 #include "llvm/IR/DataLayout.h"
@@ -141,8 +142,12 @@ CodeGenModule::CodeGenModule(ASTContext &C,
   IntTy = llvm::IntegerType::get(LLVMContext, C.getTargetInfo().getIntWidth());
   IntPtrTy = llvm::IntegerType::get(LLVMContext,
     C.getTargetInfo().getMaxPointerWidth());
-  Int8PtrTy = Int8Ty->getPointerTo(0);
-  Int8PtrPtrTy = Int8PtrTy->getPointerTo(0);
+  DefaultAS = 0;
+  if (getLangOpts().Cheerp) {
+    DefaultAS = cheerp::getCheerpDefaultDataAS(getTriple());
+  }
+  Int8PtrTy = Int8Ty->getPointerTo(DefaultAS);
+  Int8PtrPtrTy = Int8PtrTy->getPointerTo(DefaultAS);
   const llvm::DataLayout &DL = M.getDataLayout();
   AllocaInt8PtrTy = Int8Ty->getPointerTo(DL.getAllocaAddrSpace());
   GlobalsInt8PtrTy = Int8Ty->getPointerTo(DL.getDefaultGlobalsAddressSpace());
@@ -150,6 +155,11 @@ CodeGenModule::CodeGenModule(ASTContext &C,
       C.getTargetAddressSpace(GetGlobalConstantAddressSpace()));
   ASTAllocaAddressSpace = getTargetCodeGenInfo().getASTAllocaAddressSpace();
   AS0VoidPtrTy = Int8Ty->getPointerTo(0);
+
+  WasmVoidPtrTy = Int8Ty->getPointerTo(unsigned(cheerp::CheerpAS::Wasm));
+  GenericJSVoidPtrTy = Int8Ty->getPointerTo(unsigned(cheerp::CheerpAS::GenericJS));
+  ClientVoidPtrTy = Int8Ty->getPointerTo(unsigned(cheerp::CheerpAS::Client));
+  FnVoidPtrTy = Int8Ty->getPointerTo(cheerp::getCheerpFunctionAS(DefaultAS));
 
   // Build C++20 Module initializers.
   // TODO: Add Microsoft here once we know the mangling required for the
@@ -3246,12 +3256,12 @@ ConstantAddress CodeGenModule::GetWeakRefReference(const ValueDecl *VD) {
   assert(AA && "No alias?");
 
   CharUnits Alignment = getContext().getDeclAlign(VD);
-  llvm::Type *DeclTy = getTypes().ConvertTypeForMem(VD->getType());
+  llvm::Type *DeclTy = getTypes().ConvertTypeForMemInSection(VD->getType(), VD->hasAttr<AsmJSAttr>());
 
   // See if there is already something with the target's name in the module.
   llvm::GlobalValue *Entry = GetGlobalValue(AA->getAliasee());
   if (Entry) {
-    unsigned AS = getContext().getTargetAddressSpace(VD->getType());
+    unsigned AS = getContext().getCheerpTypeTargetAddressSpace(VD->getType(), *VD);
     auto Ptr = llvm::ConstantExpr::getBitCast(Entry, DeclTy->getPointerTo(AS));
     return ConstantAddress(Ptr, DeclTy, Alignment);
   }
@@ -3994,7 +4004,7 @@ llvm::Constant *CodeGenModule::GetOrCreateMultiVersionResolver(GlobalDecl GD) {
 llvm::Constant *CodeGenModule::GetOrCreateLLVMFunction(
     StringRef MangledName, llvm::Type *Ty, GlobalDecl GD, bool ForVTable,
     bool DontDefer, bool IsThunk, llvm::AttributeList ExtraAttrs,
-    ForDefinition_t IsForDefinition) {
+    ForDefinition_t IsForDefinition, unsigned AS) {
   const Decl *D = GD.getDecl();
 
   // Any attempts to use a MultiVersion function should result in retrieving
@@ -4082,8 +4092,23 @@ llvm::Constant *CodeGenModule::GetOrCreateLLVMFunction(
     IsIncompleteFunction = true;
   }
 
+  if (getLangOpts().Cheerp && !getLangOpts().OpenCL) {
+    const FunctionDecl *FD = cast_or_null<FunctionDecl>(D);
+    if (FD && (FD->hasAttr<AsmJSAttr>() || FD->hasAttr<GenericJSAttr>())) {
+      bool asmjs = FD->hasAttr<AsmJSAttr>();
+      LangAS DefaultAS = asmjs? LangAS::cheerp_wasm : LangAS::cheerp_client;
+      AS =  Context.getTargetAddressSpace(Context.getCheerpTypeAddressSpace(FD->getType(), DefaultAS));
+    } else if (AS == std::numeric_limits<unsigned>::max()) {
+      // NOTE: a function with no declaration, or with a declaration that has
+      // no section (a builtin), is one of the runtime library, which is in
+      // the default section of the target
+      AS = cheerp::getCheerpFunctionAS(this->DefaultAS);
+    }
+  } else if (AS == std::numeric_limits<unsigned>::max()) {
+    AS = getDataLayout().getProgramAddressSpace();
+  }
   llvm::Function *F =
-      llvm::Function::Create(FTy, llvm::Function::ExternalLinkage,
+      llvm::Function::Create(FTy, llvm::Function::ExternalLinkage, AS,
                              Entry ? StringRef() : MangledName, &getModule());
 
   // If we already created a function with the same mangled name (but different
@@ -4188,7 +4213,7 @@ llvm::Constant *CodeGenModule::GetAddrOfFunction(GlobalDecl GD,
   // If there was no specific requested type, just convert it now.
   if (!Ty) {
     const auto *FD = cast<FunctionDecl>(GD.getDecl());
-    Ty = getTypes().ConvertType(FD->getType());
+    Ty = getTypes().ConvertTypeInSection(FD->getType(), FD->hasAttr<AsmJSAttr>());
   }
 
   // Devirtualized destructor calls may come through here instead of via
@@ -4269,7 +4294,7 @@ GetRuntimeFunctionDecl(ASTContext &C, StringRef Name) {
 llvm::FunctionCallee
 CodeGenModule::CreateRuntimeFunction(llvm::FunctionType *FTy, StringRef Name,
                                      llvm::AttributeList ExtraAttrs, bool Local,
-                                     bool AssumeConvergent) {
+                                     bool AssumeConvergent, unsigned AS) {
   if (AssumeConvergent) {
     ExtraAttrs =
         ExtraAttrs.addFnAttribute(VMContext, llvm::Attribute::Convergent);
@@ -4278,7 +4303,7 @@ CodeGenModule::CreateRuntimeFunction(llvm::FunctionType *FTy, StringRef Name,
   llvm::Constant *C =
       GetOrCreateLLVMFunction(Name, FTy, GlobalDecl(), /*ForVTable=*/false,
                               /*DontDefer=*/false, /*IsThunk=*/false,
-                              ExtraAttrs);
+                              ExtraAttrs, NotForDefinition, AS);
 
   if (auto *F = dyn_cast<llvm::Function>(C)) {
     if (F->empty()) {
@@ -4342,6 +4367,10 @@ CodeGenModule::GetOrCreateLLVMGlobal(StringRef MangledName, llvm::Type *Ty,
   // Lookup the entry, lazily creating it if necessary.
   llvm::GlobalValue *Entry = GetGlobalValue(MangledName);
   unsigned TargetAS = getContext().getTargetAddressSpace(AddrSpace);
+  if (getLangOpts().Cheerp && TargetAS == 0) {
+    assert(D);
+    TargetAS = getContext().getCheerpTypeTargetAddressSpace(D->getType(), *D);
+  }
   if (Entry) {
     if (WeakRefReferences.erase(Entry)) {
       if (D && !D->hasAttr<WeakAttr>())
@@ -4523,7 +4552,7 @@ CodeGenModule::GetOrCreateLLVMGlobal(StringRef MangledName, llvm::Type *Ty,
   LangAS ExpectedAS =
       D ? D->getType().getAddressSpace()
         : (LangOpts.OpenCL ? LangAS::opencl_global : LangAS::Default);
-  assert(getContext().getTargetAddressSpace(ExpectedAS) == TargetAS);
+  assert(getContext().getTargetAddressSpace(ExpectedAS) == TargetAS || LangOpts.Cheerp);
   if (DAddrSpace != ExpectedAS) {
     return getTargetCodeGenInfo().performAddrSpaceCast(
         *this, GV, DAddrSpace, ExpectedAS, Ty->getPointerTo(TargetAS));
@@ -4560,7 +4589,7 @@ CodeGenModule::GetAddrOfGlobal(GlobalDecl GD, ForDefinition_t IsForDefinition) {
 
 llvm::GlobalVariable *CodeGenModule::CreateOrReplaceCXXRuntimeVariable(
     StringRef Name, llvm::Type *Ty, llvm::GlobalValue::LinkageTypes Linkage,
-    unsigned Alignment) {
+    unsigned Alignment, LangAS AddrSpace) {
   llvm::GlobalVariable *GV = getModule().getNamedGlobal(Name);
   llvm::GlobalVariable *OldGV = nullptr;
 
@@ -4575,9 +4604,17 @@ llvm::GlobalVariable *CodeGenModule::CreateOrReplaceCXXRuntimeVariable(
     OldGV = GV;
   }
 
+  unsigned AS = getDataLayout().getDefaultGlobalsAddressSpace();
+  if (getLangOpts().Cheerp) {
+    // NOTE: runtime globals not owned by a class sit in the default AS of the target
+    if (AddrSpace == LangAS::Default)
+      AddrSpace = getTriple().isCheerpWasm()? LangAS::cheerp_wasm : LangAS::cheerp_genericjs;
+    AS = getContext().getTargetAddressSpace(AddrSpace);
+  }
   // Create a new variable.
   GV = new llvm::GlobalVariable(getModule(), Ty, /*isConstant=*/true,
-                                Linkage, nullptr, Name);
+                                Linkage, nullptr, Name,
+                                nullptr, llvm::GlobalVariable::NotThreadLocal, AS);
 
   if (OldGV) {
     // Replace occurrences of the old variable if needed.
@@ -4613,7 +4650,7 @@ llvm::Constant *CodeGenModule::GetAddrOfGlobalVar(const VarDecl *D,
   assert(D->hasGlobalStorage() && "Not a global variable");
   QualType ASTTy = D->getType();
   if (!Ty)
-    Ty = getTypes().ConvertTypeForMem(ASTTy);
+    Ty = getTypes().ConvertTypeForMemInSection(ASTTy, D->hasAttr<AsmJSAttr>());
 
   StringRef MangledName = getMangledName(D);
   return GetOrCreateLLVMGlobal(MangledName, Ty, ASTTy.getAddressSpace(), D,
@@ -4627,6 +4664,10 @@ CodeGenModule::CreateRuntimeVariable(llvm::Type *Ty,
                                      StringRef Name) {
   LangAS AddrSpace = getContext().getLangOpts().OpenCL ? LangAS::opencl_global
                                                        : LangAS::Default;
+  if (getContext().getLangOpts().Cheerp) {
+    AddrSpace = getContext().getTargetInfo().getTriple().isCheerpWasm()?
+      LangAS::cheerp_wasm : LangAS::cheerp_genericjs;
+  }
   auto *Ret = GetOrCreateLLVMGlobal(Name, Ty, AddrSpace, nullptr);
   setDSOLocal(cast<llvm::GlobalValue>(Ret->stripPointerCasts()));
   return Ret;
@@ -4698,6 +4739,13 @@ LangAS CodeGenModule::GetGlobalVarAddressSpace(const VarDecl *D) {
     if (OpenMPRuntime->hasAllocateAttributeForGlobalVar(D, AS))
       return AS;
   }
+  if (LangOpts.Cheerp) {
+    if (!D) {
+      return getTriple().isCheerpWasm()? LangAS::cheerp_wasm : LangAS::cheerp_genericjs;
+    }
+    LangAS DefaultAS = D->hasAttr<AsmJSAttr>() ? LangAS::cheerp_wasm : LangAS::cheerp_genericjs;
+    return Context.getCheerpTypeAddressSpace(D->getType(), DefaultAS);
+  }
   return getTargetCodeGenInfo().getGlobalVarAddressSpace(*this, D);
 }
 
@@ -4715,6 +4763,9 @@ LangAS CodeGenModule::GetGlobalConstantAddressSpace() const {
     // UniformConstant storage class is not viable as pointers to it may not be
     // casted to Generic pointers which are used to model HIP's "flat" pointers.
     return LangAS::cuda_device;
+  if (LangOpts.Cheerp) {
+    return getTriple().isCheerpWasm()? LangAS::cheerp_wasm : LangAS::cheerp_genericjs;
+  }
   if (auto AS = getTarget().getConstantAddressSpace())
     return *AS;
   return LangAS::Default;
@@ -4730,8 +4781,12 @@ LangAS CodeGenModule::GetGlobalConstantAddressSpace() const {
 // they should not be casted to default address space.
 static llvm::Constant *
 castStringLiteralToDefaultAddressSpace(CodeGenModule &CGM,
-                                       llvm::GlobalVariable *GV) {
+                                       llvm::GlobalVariable *GV, bool asmjs) {
   llvm::Constant *Cast = GV;
+  // CHEERP: NOTE: a string literal stays in its own address space. It is
+  // converted where it meets a declared type, like any other pointer
+  if (CGM.getLangOpts().Cheerp)
+    return Cast;
   if (!CGM.getLangOpts().OpenCL) {
     auto AS = CGM.GetGlobalConstantAddressSpace();
     if (AS != LangAS::Default)
@@ -5442,7 +5497,8 @@ void CodeGenModule::EmitGlobalFunctionDefinition(GlobalDecl GD,
     AddGlobalAnnotations(D, Fn);
 }
 
-llvm::Function* CodeGenModule::GetUserCastIntrinsic(const CastExpr* CE, QualType SrcTy, QualType DestTy)
+llvm::Function* CodeGenModule::GetUserCastIntrinsic(const CastExpr* CE, QualType SrcTy, QualType DestTy, llvm::Type* llvmSrcTy,
+                                                    llvm::Type* llvmDestTy)
 {
   bool asmjs = getTypes().isAsmJS();
   bool isFunctionCast = SrcTy->isFunctionPointerType() || DestTy->isFunctionPointerType();
@@ -5454,7 +5510,7 @@ llvm::Function* CodeGenModule::GetUserCastIntrinsic(const CastExpr* CE, QualType
   if(!CE->isCheerpSafe() && !isFunctionCast && !isVoidPtrCast && !asmjs && !isByteLayoutCast)
     getDiags().Report(CE->getBeginLoc(), diag::warn_cheerp_unsafe_cast);
 
-  llvm::Type* types[] = { getTypes().ConvertType(DestTy), getTypes().ConvertType(SrcTy) };
+  llvm::Type* types[] = { llvmDestTy ? llvmDestTy : getTypes().ConvertType(DestTy), llvmSrcTy };
 
   return llvm::Intrinsic::getDeclaration(&getModule(),
                                      llvm::Intrinsic::cheerp_cast_user, types);
@@ -5480,7 +5536,7 @@ void CodeGenModule::EmitAliasDefinition(GlobalDecl GD) {
 
   Aliases.push_back(GD);
 
-  llvm::Type *DeclTy = getTypes().ConvertTypeForMem(D->getType());
+  llvm::Type *DeclTy = getTypes().ConvertTypeForMemInSection(D->getType(), D->hasAttr<AsmJSAttr>());
 
   // Create a reference to the named value.  This ensures that it is emitted
   // if a deferred decl.
@@ -5491,8 +5547,9 @@ void CodeGenModule::EmitAliasDefinition(GlobalDecl GD) {
                                       /*ForVTable=*/false);
     LT = getFunctionLinkage(GD);
   } else {
-    Aliasee = GetOrCreateLLVMGlobal(AA->getAliasee(), DeclTy, LangAS::Default,
-                                    /*D=*/nullptr);
+    LangAS DefaultAS = D->hasAttr<AsmJSAttr>() ? LangAS::cheerp_wasm : LangAS::cheerp_genericjs;
+    LangAS AS = Context.getCheerpTypeAddressSpace(D->getType(), DefaultAS);
+    Aliasee = GetOrCreateLLVMGlobal(AA->getAliasee(), DeclTy, AS, /*D=*/nullptr);
     if (const auto *VD = dyn_cast<VarDecl>(GD.getDecl()))
       LT = getLLVMLinkageVarDefinition(VD, D->getType().isConstQualified());
     else
@@ -5929,6 +5986,10 @@ GenerateStringLiteral(llvm::Constant *C, llvm::GlobalValue::LinkageTypes LT,
   unsigned AddrSpace = CGM.getContext().getTargetAddressSpace(
       CGM.GetGlobalConstantAddressSpace());
 
+  if (AddrSpace == 0 && CGM.getContext().getLangOpts().Cheerp) {
+      AddrSpace = cheerp::getCheerpDefaultDataAS(CGM.getTarget().getTriple());
+  }
+
   llvm::Module &M = CGM.getModule();
   // Create a global variable for this string
   auto *GV = new llvm::GlobalVariable(
@@ -5962,7 +6023,7 @@ CodeGenModule::GetAddrOfConstantStringFromLiteral(const StringLiteral *S,
     if (auto GV = *Entry) {
       if (uint64_t(Alignment.getQuantity()) > GV->getAlignment())
         GV->setAlignment(Alignment.getAsAlign());
-      return ConstantAddress(castStringLiteralToDefaultAddressSpace(*this, GV),
+      return ConstantAddress(castStringLiteralToDefaultAddressSpace(*this, GV, getTypes().isAsmJS()),
                              GV->getValueType(), Alignment);
     }
   }
@@ -5996,7 +6057,7 @@ CodeGenModule::GetAddrOfConstantStringFromLiteral(const StringLiteral *S,
 
   SanitizerMD->reportGlobal(GV, S->getStrTokenLoc(0), "<string literal>");
 
-  return ConstantAddress(castStringLiteralToDefaultAddressSpace(*this, GV),
+  return ConstantAddress(castStringLiteralToDefaultAddressSpace(*this, GV, getTypes().isAsmJS()),
                          GV->getValueType(), Alignment);
 }
 
@@ -6029,7 +6090,7 @@ ConstantAddress CodeGenModule::GetAddrOfConstantCString(
     if (auto GV = *Entry) {
       if (uint64_t(Alignment.getQuantity()) > GV->getAlignment())
         GV->setAlignment(Alignment.getAsAlign());
-      return ConstantAddress(castStringLiteralToDefaultAddressSpace(*this, GV),
+      return ConstantAddress(castStringLiteralToDefaultAddressSpace(*this, GV, getTypes().isAsmJS()),
                              GV->getValueType(), Alignment);
     }
   }
@@ -6043,7 +6104,7 @@ ConstantAddress CodeGenModule::GetAddrOfConstantCString(
   if (Entry)
     *Entry = GV;
 
-  return ConstantAddress(castStringLiteralToDefaultAddressSpace(*this, GV),
+  return ConstantAddress(castStringLiteralToDefaultAddressSpace(*this, GV, getTypes().isAsmJS()),
                          GV->getValueType(), Alignment);
 }
 
@@ -6953,7 +7014,7 @@ void CodeGenModule::EmitOMPThreadPrivateDecl(const OMPThreadPrivateDecl *D) {
                                                         /*ForRef=*/false);
 
     Address Addr(GetAddrOfGlobalVar(VD),
-                 getTypes().ConvertTypeForMem(VD->getType()),
+                 getTypes().ConvertTypeForMemInSection(VD->getType(), VD->hasAttr<AsmJSAttr>()),
                  getContext().getDeclAlign(VD));
     if (auto InitFunction = getOpenMPRuntime().emitThreadPrivateVarDefinition(
             VD, Addr, RefExpr->getBeginLoc(), PerformInit))

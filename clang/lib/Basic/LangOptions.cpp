@@ -198,7 +198,7 @@ void LangOptions::setLangDefaults(LangOptions &Opts, Language Lang,
   Opts.Half = Opts.OpenCL || Opts.HLSL;
 
   Opts.Cheerp =
-      T.isCheerp() && !(Opts.CUDA || Opts.OpenCL || Opts.HLSL || Opts.isSYCL());
+      T.isCheerp() && !(Opts.CUDA || Opts.OpenCL || Opts.HLSL || Opts.isSYCL() || Opts.Blocks);
   if (Opts.Cheerp) {
     Opts.CheerpDefaultEnv = T.isCheerpGenericJS() ? GenericJS : Wasm;
   }

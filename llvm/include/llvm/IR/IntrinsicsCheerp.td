@@ -16,7 +16,10 @@
 
 
 //===-------------------------- Cheerp Intrinsics --------------------------===//
-//
+
+// pointer to wasm address space
+def llvm_wasm_ptr_ty        : LLVMQualPointerType<llvm_i8_ty, 4>;
+
 // Casting helpers
 def int_cheerp_downcast  : Intrinsic<[llvm_anyptr_ty],
                              [llvm_anyptr_ty, llvm_i32_ty],
@@ -43,18 +46,22 @@ def int_cheerp_typed_ptrcast : Intrinsic<[llvm_anyptr_ty],
 
 def int_cheerp_pointer_element_type : Intrinsic<[], [llvm_anyptr_ty], [IntrInaccessibleMemOnly]>;
 
+// pointer to js address space
+def llvm_js_ptr_ty        : LLVMQualPointerType<llvm_i8_ty, 2>;
+
 // Type safe memory allocation
+// NOTE: the first argument is the wasm allocation function, or null in JS memory
 def int_cheerp_allocate  : Intrinsic<[llvm_anyptr_ty],
-                             [llvm_ptr_ty,llvm_i32_ty]>;
+                             [llvm_wasm_ptr_ty,llvm_i32_ty]>;
 def int_cheerp_allocate_array  : Intrinsic<[llvm_anyptr_ty],
-                             [llvm_ptr_ty,llvm_i32_ty]>;
+                             [llvm_wasm_ptr_ty,llvm_i32_ty]>;
 def int_cheerp_get_array_len  : Intrinsic<[llvm_i32_ty],
                              [llvm_anyptr_ty]>;
 def int_cheerp_reallocate  : Intrinsic<[llvm_anyptr_ty],
-                             [llvm_ptr_ty,llvm_anyptr_ty, llvm_i32_ty]>;
+                             [llvm_wasm_ptr_ty,llvm_anyptr_ty, llvm_i32_ty]>;
 def int_cheerp_deallocate  : Intrinsic<[],
-                             [llvm_ptr_ty, llvm_anyptr_ty]>;
-def int_cheerp_coro_alloc  : Intrinsic<[llvm_ptr_ty],
+                             [llvm_wasm_ptr_ty, llvm_anyptr_ty]>;
+def int_cheerp_coro_alloc  : Intrinsic<[llvm_js_ptr_ty],
                              [llvm_i32_ty]>;
 
 // Access to pointer components
@@ -121,11 +128,11 @@ def int_cheerp_get_thread_setup_resolve : Intrinsic<[llvm_anyptr_ty]>;
 def int_cheerp_get_thread_setup_reject : Intrinsic<[llvm_anyptr_ty]>;
 
 def int_cheerp_atomic_wait : Intrinsic<[llvm_i32_ty],
-                              [llvm_ptr_ty, llvm_i32_ty, llvm_i64_ty]>,
+                              [llvm_wasm_ptr_ty, llvm_i32_ty, llvm_i64_ty]>,
                               ClangBuiltin<"__builtin_cheerp_atomic_wait">;
 
 def int_cheerp_atomic_notify : Intrinsic<[llvm_i32_ty],
-                                [llvm_ptr_ty, llvm_i32_ty]>,
+                                [llvm_wasm_ptr_ty, llvm_i32_ty]>,
                                 ClangBuiltin<"__builtin_cheerp_atomic_notify">;
 
 def int_cheerp_environ : Intrinsic<[llvm_anyptr_ty]>;
@@ -150,8 +157,9 @@ def int_cheerp_wasm_splat : Intrinsic<[llvm_anyvector_ty],
                             [IntrNoMem, IntrSpeculatable]>;
 
 // CheerpOS helpers
-def int_cheerp_locals_stack : Intrinsic<[llvm_ptr_ty],
-                              [llvm_ptr_ty],
+// NOTE: The locals stack is in linear memory
+def int_cheerp_locals_stack : Intrinsic<[llvm_wasm_ptr_ty],
+                              [llvm_wasm_ptr_ty],
                               [IntrNoMem]>;
 
 def int_cheerp_checked_load : Intrinsic<[llvm_any_ty],

@@ -53,6 +53,7 @@ void CodeGenFunction::EmitStopPoint(const Stmt *S) {
 void CodeGenFunction::EmitStmt(const Stmt *S, ArrayRef<const Attr *> Attrs) {
   assert(S && "Null statement?");
   PGO.setCurrentStmt(S);
+  CheerpCurStmtLoc = S->getBeginLoc();
 
   // These statements have their own debug info handling.
   if (EmitSimpleStmt(S, Attrs))
@@ -1222,9 +1223,20 @@ CodeGenFunction::EmitCXXForRangeStmt(const CXXForRangeStmt &S,
   EmitBlock(LoopExit.getBlock(), true);
 }
 
+llvm::Value *CodeGenFunction::EmitCheerpReturnValueConversion(
+    llvm::Value *V, QualType RetTy, SourceLocation Loc) {
+  if (!getLangOpts().Cheerp || !V->getType()->isPointerTy() ||
+      !ReturnValue.getElementType()->isPointerTy())
+    return V;
+  return EmitCheerpAddrSpaceConversion(V, ReturnValue.getElementType(), RetTy,
+                                       Loc);
+}
+
 void CodeGenFunction::EmitReturnOfRValue(RValue RV, QualType Ty) {
   if (RV.isScalar()) {
-    Builder.CreateStore(RV.getScalarVal(), ReturnValue);
+    Builder.CreateStore(
+        EmitCheerpReturnValueConversion(RV.getScalarVal(), Ty, SourceLocation()),
+        ReturnValue);
   } else if (RV.isAggregate()) {
     LValue Dest = MakeAddrLValue(ReturnValue, Ty);
     LValue Src = MakeAddrLValue(RV.getAggregateAddress(), Ty);
@@ -1350,11 +1362,17 @@ void CodeGenFunction::EmitReturnStmt(const ReturnStmt &S) {
     // If this function returns a reference, take the address of the expression
     // rather than the value.
     RValue Result = EmitReferenceBindingToExpr(RV);
-    Builder.CreateStore(Result.getScalarVal(), ReturnValue);
+    Builder.CreateStore(EmitCheerpReturnValueConversion(Result.getScalarVal(),
+                                                        FnRetTy,
+                                                        RV->getExprLoc()),
+                        ReturnValue);
   } else {
     switch (getEvaluationKind(RV->getType())) {
     case TEK_Scalar:
-      Builder.CreateStore(EmitScalarExpr(RV), ReturnValue);
+      Builder.CreateStore(EmitCheerpReturnValueConversion(EmitScalarExpr(RV),
+                                                          FnRetTy,
+                                                          RV->getExprLoc()),
+                          ReturnValue);
       break;
     case TEK_Complex:
       EmitComplexExprIntoLValue(RV, MakeAddrLValue(ReturnValue, RV->getType()),

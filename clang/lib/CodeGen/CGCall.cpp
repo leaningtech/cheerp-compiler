@@ -87,6 +87,8 @@ CanQualType CodeGenTypes::DeriveThisType(const CXXRecordDecl *RD,
 
   if (MD)
     RecTy = Context.getAddrSpaceQualType(RecTy, MD->getMethodQualifiers().getAddressSpace());
+  else if (RD)
+    RecTy = Context.getAddrSpaceQualType(RecTy, Context.getCheerpTypeAddressSpace(RD));
   return Context.getPointerType(CanQualType::CreateUnsafe(RecTy));
 }
 
@@ -113,7 +115,7 @@ CodeGenTypes::arrangeFreeFunctionType(CanQual<FunctionNoProtoType> FTNP) {
   return arrangeLLVMFunctionInfo(FTNP->getReturnType().getUnqualifiedType(),
                                  /*instanceMethod=*/false,
                                  /*chainCall=*/false, None,
-                                 FTNP->getExtInfo(), {}, RequiredArgs(0));
+                                 FTNP->getExtInfo(), {}, RequiredArgs(0), isAsmJS());
 }
 
 static void addExtParameterInfosForCall(
@@ -181,7 +183,7 @@ static void appendParameterTypes(const CodeGenTypes &CGT,
 static const CGFunctionInfo &
 arrangeLLVMFunctionInfo(CodeGenTypes &CGT, bool instanceMethod,
                         SmallVectorImpl<CanQualType> &prefix,
-                        CanQual<FunctionProtoType> FTP) {
+                        CanQual<FunctionProtoType> FTP, bool asmjs) {
   SmallVector<FunctionProtoType::ExtParameterInfo, 16> paramInfos;
   RequiredArgs Required = RequiredArgs::forPrototypePlus(FTP, prefix.size());
   // FIXME: Kill copy.
@@ -191,7 +193,7 @@ arrangeLLVMFunctionInfo(CodeGenTypes &CGT, bool instanceMethod,
   return CGT.arrangeLLVMFunctionInfo(resultType, instanceMethod,
                                      /*chainCall=*/false, prefix,
                                      FTP->getExtInfo(), paramInfos,
-                                     Required);
+                                     Required, asmjs);
 }
 
 /// Arrange the argument and result information for a value of the
@@ -200,7 +202,7 @@ const CGFunctionInfo &
 CodeGenTypes::arrangeFreeFunctionType(CanQual<FunctionProtoType> FTP) {
   SmallVector<CanQualType, 16> argTypes;
   return ::arrangeLLVMFunctionInfo(*this, /*instanceMethod=*/false, argTypes,
-                                   FTP);
+                                   FTP, isAsmJS());
 }
 
 /// Cheerp: The LLVM type that GetFunctionType makes from the arrangement of
@@ -223,7 +225,7 @@ CodeGenTypes::GetFunctionTypeWithoutArrangement(CanQual<FunctionProtoType> FTP) 
   std::unique_ptr<CGFunctionInfo> FI(CGFunctionInfo::create(
       CC, /*instanceMethod=*/false, /*chainCall=*/false, FTP->getExtInfo(),
       paramInfos, FTP->getReturnType().getUnqualifiedType(), argTypes,
-      Required));
+      Required, isAsmJS()));
 
   // As computeInfo and arrangeLLVMFunctionInfo would.
   auto Classify = [&](QualType T, bool IsReturn, ABIArgInfo &AI) {
@@ -310,9 +312,10 @@ CodeGenTypes::arrangeCXXMethodType(const CXXRecordDecl *RD,
   // Add the 'this' pointer.
   argTypes.push_back(DeriveThisType(RD, MD));
 
+  bool asmjs = MD? MD->hasAttr<AsmJSAttr>() : RD->hasAttr<AsmJSAttr>();
   return ::arrangeLLVMFunctionInfo(
       *this, true, argTypes,
-      FTP->getCanonicalTypeUnqualified().getAs<FunctionProtoType>());
+      FTP->getCanonicalTypeUnqualified().getAs<FunctionProtoType>(), asmjs);
 }
 
 /// Set calling convention for CUDA/HIP kernel.
@@ -344,6 +347,7 @@ CodeGenTypes::arrangeCXXMethodDeclaration(const CXXMethodDecl *MD) {
     return arrangeCXXMethodType(ThisType, prototype.getTypePtr(), MD);
   }
 
+  CheerpSectionScope SectionScope(*this, MD->hasAttr<AsmJSAttr>());
   return arrangeFreeFunctionType(prototype);
 }
 
@@ -403,7 +407,7 @@ CodeGenTypes::arrangeCXXStructorDeclaration(GlobalDecl GD) {
                                      : Context.VoidTy;
   return arrangeLLVMFunctionInfo(resultType, /*instanceMethod=*/true,
                                  /*chainCall=*/false, argTypes, extInfo,
-                                 paramInfos, required);
+                                 paramInfos, required, MD->hasAttr<AsmJSAttr>());
 }
 
 static SmallVector<CanQualType, 16>
@@ -479,7 +483,7 @@ CodeGenTypes::arrangeCXXConstructorCall(const CallArgList &args,
   }
   return arrangeLLVMFunctionInfo(ResultType, /*instanceMethod=*/true,
                                  /*chainCall=*/false, ArgTypes, Info,
-                                 ParamInfos, Required);
+                                 ParamInfos, Required, D->hasAttr<AsmJSAttr>());
 }
 
 /// Arrange the argument and result information for the declaration or
@@ -496,6 +500,8 @@ CodeGenTypes::arrangeFunctionDeclaration(const FunctionDecl *FD) {
   setCUDAKernelCallingConvention(FTy, CGM, FD);
   const FunctionType* FT = cast<FunctionType>(FTy);
 
+  CheerpSectionScope SectionScope(*this, FD->hasAttr<AsmJSAttr>());
+
   // Convert all required parameters types ahead of time
   ConvertType(FT->getReturnType());
   if (const FunctionProtoType *FPT = dyn_cast<FunctionProtoType>(FT))
@@ -507,7 +513,8 @@ CodeGenTypes::arrangeFunctionDeclaration(const FunctionDecl *FD) {
   if (CanQual<FunctionNoProtoType> noProto = FTy.getAs<FunctionNoProtoType>()) {
     return arrangeLLVMFunctionInfo(
         noProto->getReturnType(), /*instanceMethod=*/false,
-        /*chainCall=*/false, None, noProto->getExtInfo(), {},RequiredArgs::All);
+        /*chainCall=*/false, None, noProto->getExtInfo(), {},RequiredArgs::All,
+        isAsmJS());
   }
 
   return arrangeFreeFunctionType(FTy.castAs<FunctionProtoType>());
@@ -558,7 +565,7 @@ CodeGenTypes::arrangeObjCMessageSendSignature(const ObjCMethodDecl *MD,
 
   return arrangeLLVMFunctionInfo(
       GetReturnType(MD->getReturnType()), /*instanceMethod=*/false,
-      /*chainCall=*/false, argTys, einfo, extParamInfos, required);
+      /*chainCall=*/false, argTys, einfo, extParamInfos, required, isAsmJS());
 }
 
 const CGFunctionInfo &
@@ -569,7 +576,7 @@ CodeGenTypes::arrangeUnprototypedObjCMessageSend(QualType returnType,
 
   return arrangeLLVMFunctionInfo(
       GetReturnType(returnType), /*instanceMethod=*/false,
-      /*chainCall=*/false, argTypes, einfo, {}, RequiredArgs::All);
+      /*chainCall=*/false, argTypes, einfo, {}, RequiredArgs::All, isAsmJS());
 }
 
 const CGFunctionInfo &
@@ -596,7 +603,7 @@ CodeGenTypes::arrangeUnprototypedMustTailThunk(const CXXMethodDecl *MD) {
   CanQualType ArgTys[] = {DeriveThisType(MD->getParent(), MD)};
   return arrangeLLVMFunctionInfo(Context.VoidTy, /*instanceMethod=*/false,
                                  /*chainCall=*/false, ArgTys,
-                                 FTP->getExtInfo(), {}, RequiredArgs(1));
+                                 FTP->getExtInfo(), {}, RequiredArgs(1), MD->hasAttr<AsmJSAttr>());
 }
 
 const CGFunctionInfo &
@@ -617,7 +624,7 @@ CodeGenTypes::arrangeMSCtorClosure(const CXXConstructorDecl *CD,
   return arrangeLLVMFunctionInfo(Context.VoidTy, /*instanceMethod=*/true,
                                  /*chainCall=*/false, ArgTys,
                                  FunctionType::ExtInfo(CC), {},
-                                 RequiredArgs::All);
+                                 RequiredArgs::All, CD->hasAttr<AsmJSAttr>());
 }
 
 /// Arrange a call as unto a free function, except possibly with an
@@ -628,7 +635,7 @@ arrangeFreeFunctionLikeCall(CodeGenTypes &CGT,
                             const CallArgList &args,
                             const FunctionType *fnType,
                             unsigned numExtraRequiredArgs,
-                            bool chainCall) {
+                            bool chainCall, bool asmjs) {
   assert(args.size() >= numExtraRequiredArgs);
 
   llvm::SmallVector<FunctionProtoType::ExtParameterInfo, 16> paramInfos;
@@ -663,7 +670,7 @@ arrangeFreeFunctionLikeCall(CodeGenTypes &CGT,
   return CGT.arrangeLLVMFunctionInfo(GetReturnType(fnType->getReturnType()),
                                      /*instanceMethod=*/false, chainCall,
                                      argTypes, fnType->getExtInfo(), paramInfos,
-                                     required);
+                                     required, asmjs);
 }
 
 /// Figure out the rules for calling a function with the given formal
@@ -673,30 +680,31 @@ arrangeFreeFunctionLikeCall(CodeGenTypes &CGT,
 const CGFunctionInfo &
 CodeGenTypes::arrangeFreeFunctionCall(const CallArgList &args,
                                       const FunctionType *fnType,
-                                      bool chainCall) {
+                                      bool chainCall, bool asmjs) {
   return arrangeFreeFunctionLikeCall(*this, CGM, args, fnType,
-                                     chainCall ? 1 : 0, chainCall);
+                                     chainCall ? 1 : 0, chainCall, asmjs);
 }
 
 /// A block function is essentially a free function with an
 /// extra implicit argument.
 const CGFunctionInfo &
 CodeGenTypes::arrangeBlockFunctionCall(const CallArgList &args,
-                                       const FunctionType *fnType) {
+                                       const FunctionType *fnType, bool asmjs) {
   return arrangeFreeFunctionLikeCall(*this, CGM, args, fnType, 1,
-                                     /*chainCall=*/false);
+                                     /*chainCall=*/false, asmjs);
 }
 
 const CGFunctionInfo &
 CodeGenTypes::arrangeBlockFunctionDeclaration(const FunctionProtoType *proto,
-                                              const FunctionArgList &params) {
+                                              const FunctionArgList &params,
+                                              bool asmjs) {
   auto paramInfos = getExtParameterInfosForCall(proto, 1, params.size());
   auto argTypes = getArgTypesForDeclaration(Context, params);
 
   return arrangeLLVMFunctionInfo(GetReturnType(proto->getReturnType()),
                                  /*instanceMethod*/ false, /*chainCall*/ false,
                                  argTypes, proto->getExtInfo(), paramInfos,
-                                 RequiredArgs::forPrototypePlus(proto, 1));
+                                 RequiredArgs::forPrototypePlus(proto, 1), asmjs);
 }
 
 const CGFunctionInfo &
@@ -709,7 +717,7 @@ CodeGenTypes::arrangeBuiltinFunctionCall(QualType resultType,
   return arrangeLLVMFunctionInfo(
       GetReturnType(resultType), /*instanceMethod=*/false,
       /*chainCall=*/false, argTypes, FunctionType::ExtInfo(),
-      /*paramInfos=*/ {}, RequiredArgs::All);
+      /*paramInfos=*/ {}, RequiredArgs::All, getTarget().getTriple().isCheerpWasm());
 }
 
 const CGFunctionInfo &
@@ -719,7 +727,7 @@ CodeGenTypes::arrangeBuiltinFunctionDeclaration(QualType resultType,
 
   return arrangeLLVMFunctionInfo(
       GetReturnType(resultType), /*instanceMethod=*/false, /*chainCall=*/false,
-      argTypes, FunctionType::ExtInfo(), {}, RequiredArgs::All);
+      argTypes, FunctionType::ExtInfo(), {}, RequiredArgs::All, getTarget().getTriple().isCheerpWasm());
 }
 
 const CGFunctionInfo &
@@ -727,7 +735,7 @@ CodeGenTypes::arrangeBuiltinFunctionDeclaration(CanQualType resultType,
                                               ArrayRef<CanQualType> argTypes) {
   return arrangeLLVMFunctionInfo(
       resultType, /*instanceMethod=*/false, /*chainCall=*/false,
-      argTypes, FunctionType::ExtInfo(), {}, RequiredArgs::All);
+      argTypes, FunctionType::ExtInfo(), {}, RequiredArgs::All, getTarget().getTriple().isCheerpWasm());
 }
 
 /// Arrange a call to a C++ method, passing the given arguments.
@@ -738,7 +746,8 @@ const CGFunctionInfo &
 CodeGenTypes::arrangeCXXMethodCall(const CallArgList &args,
                                    const FunctionProtoType *proto,
                                    RequiredArgs required,
-                                   unsigned numPrefixArgs) {
+                                   unsigned numPrefixArgs,
+                                   bool asmjs) {
   assert(numPrefixArgs + 1 <= args.size() &&
          "Emitting a call with less args than the required prefix?");
   // Add one to account for `this`. It's a bit awkward here, but we don't count
@@ -752,13 +761,13 @@ CodeGenTypes::arrangeCXXMethodCall(const CallArgList &args,
   FunctionType::ExtInfo info = proto->getExtInfo();
   return arrangeLLVMFunctionInfo(
       GetReturnType(proto->getReturnType()), /*instanceMethod=*/true,
-      /*chainCall=*/false, argTypes, info, paramInfos, required);
+      /*chainCall=*/false, argTypes, info, paramInfos, required, asmjs);
 }
 
 const CGFunctionInfo &CodeGenTypes::arrangeNullaryFunction() {
   return arrangeLLVMFunctionInfo(
       getContext().VoidTy, /*instanceMethod=*/false, /*chainCall=*/false,
-      None, FunctionType::ExtInfo(), {}, RequiredArgs::All);
+      None, FunctionType::ExtInfo(), {}, RequiredArgs::All, isAsmJS());
 }
 
 const CGFunctionInfo &
@@ -784,7 +793,8 @@ CodeGenTypes::arrangeCall(const CGFunctionInfo &signature,
                                  argTypes,
                                  signature.getExtInfo(),
                                  paramInfos,
-                                 signature.getRequiredArgs());
+                                 signature.getRequiredArgs(),
+                                 signature.isAsmJS());
 }
 
 namespace clang {
@@ -803,14 +813,15 @@ CodeGenTypes::arrangeLLVMFunctionInfo(CanQualType resultType,
                                       ArrayRef<CanQualType> argTypes,
                                       FunctionType::ExtInfo info,
                      ArrayRef<FunctionProtoType::ExtParameterInfo> paramInfos,
-                                      RequiredArgs required) {
+                                      RequiredArgs required,
+                                      bool asmjs) {
   assert(llvm::all_of(argTypes,
                       [](CanQualType T) { return T.isCanonicalAsParam(); }));
 
   // Lookup or create unique function info.
   llvm::FoldingSetNodeID ID;
   CGFunctionInfo::Profile(ID, instanceMethod, chainCall, info, paramInfos,
-                          required, resultType, argTypes);
+                          required, resultType, argTypes, asmjs);
 
   void *insertPos = nullptr;
   CGFunctionInfo *FI = FunctionInfos.FindNodeOrInsertPos(ID, insertPos);
@@ -821,7 +832,7 @@ CodeGenTypes::arrangeLLVMFunctionInfo(CanQualType resultType,
 
   // Construct the function info.  We co-allocate the ArgInfos.
   FI = CGFunctionInfo::create(CC, instanceMethod, chainCall, info,
-                              paramInfos, resultType, argTypes, required);
+                              paramInfos, resultType, argTypes, required, asmjs);
   FunctionInfos.InsertNode(FI, insertPos);
 
   bool inserted = FunctionsBeingProcessed.insert(FI).second;
@@ -844,11 +855,11 @@ CodeGenTypes::arrangeLLVMFunctionInfo(CanQualType resultType,
   // default now.
   ABIArgInfo &retInfo = FI->getReturnInfo();
   if (retInfo.canHaveCoerceToType() && retInfo.getCoerceToType() == nullptr)
-    retInfo.setCoerceToType(ConvertType(FI->getReturnType()));
+    retInfo.setCoerceToType(ConvertTypeInSection(FI->getReturnType(), asmjs));
 
   for (auto &I : FI->arguments())
     if (I.info.canHaveCoerceToType() && I.info.getCoerceToType() == nullptr)
-      I.info.setCoerceToType(ConvertType(I.type));
+      I.info.setCoerceToType(ConvertTypeInSection(I.type, asmjs));
 
   bool erased = FunctionsBeingProcessed.erase(FI); (void)erased;
   assert(erased && "Not in set?");
@@ -863,7 +874,8 @@ CGFunctionInfo *CGFunctionInfo::create(unsigned llvmCC,
                                        ArrayRef<ExtParameterInfo> paramInfos,
                                        CanQualType resultType,
                                        ArrayRef<CanQualType> argTypes,
-                                       RequiredArgs required) {
+                                       RequiredArgs required,
+                                       bool asmjs) {
   assert(paramInfos.empty() || paramInfos.size() == argTypes.size());
   assert(!required.allowsOptionalArgs() ||
          required.getNumRequiredArgs() <= argTypes.size());
@@ -892,6 +904,7 @@ CGFunctionInfo *CGFunctionInfo::create(unsigned llvmCC,
   FI->HasExtParameterInfos = !paramInfos.empty();
   FI->getArgsBuffer()[0].type = resultType;
   FI->MaxVectorWidth = 0;
+  FI->AsmJS = asmjs;
   for (unsigned i = 0, e = argTypes.size(); i != e; ++i)
     FI->getArgsBuffer()[i + 1].type = argTypes[i];
   for (unsigned i = 0, e = paramInfos.size(); i != e; ++i)
@@ -1709,7 +1722,9 @@ CodeGenTypes::GetFunctionType(const CGFunctionInfo &FI) {
     llvm::Type *Ty = ConvertType(Ret);
     if (Ty->isIntegerTy(64))
       Ty = ConvertTypeForMem(Ret);
-    unsigned AddressSpace = Context.getTargetAddressSpace(Ret);
+    unsigned AddressSpace = Context.getLangOpts().Cheerp?
+      FI.getReturnInfo().getIndirectAddrSpace() :
+      Context.getTargetAddressSpace(Ret);
     ArgTypes[IRFunctionArgs.getSRetArgNo()] =
         llvm::PointerType::get(Ty, AddressSpace);
   }
@@ -1745,9 +1760,10 @@ CodeGenTypes::GetFunctionType(const CGFunctionInfo &FI) {
     case ABIArgInfo::Indirect: {
       assert(NumIRArgs == 1);
       // indirect arguments are always on the stack, which is alloca addr space.
+      unsigned AS = ArgInfo.getIndirectAddrSpace();
+      AS = AS? AS : CGM.getDataLayout().getAllocaAddrSpace();
       llvm::Type *LTy = ConvertTypeForMem(it->type);
-      ArgTypes[FirstIRArg] = LTy->getPointerTo(
-          CGM.getDataLayout().getAllocaAddrSpace());
+      ArgTypes[FirstIRArg] = LTy->getPointerTo(AS);
       break;
     }
     case ABIArgInfo::IndirectAliased: {
@@ -2147,6 +2163,7 @@ void CodeGenModule::ConstructAttributeList(StringRef Name,
                                            llvm::AttributeList &AttrList,
                                            unsigned &CallingConv,
                                            bool AttrOnCallSite, bool IsThunk) {
+  CodeGenTypes::CheerpSectionScope SectionScope(getTypes(), FI.isAsmJS());
   llvm::AttrBuilder FuncAttrs(getLLVMContext());
   llvm::AttrBuilder RetAttrs(getLLVMContext());
 
@@ -5002,7 +5019,7 @@ RValue CodeGenFunction::EmitCall(const CGFunctionInfo &CallInfo,
 
         assert((FirstIRArg >= IRFuncTy->getNumParams() ||
                 IRFuncTy->getParamType(FirstIRArg)->getPointerAddressSpace() ==
-                    TD->getAllocaAddrSpace()) &&
+                    TD->getAllocaAddrSpace() || getContext().getLangOpts().Cheerp) &&
                "indirect argument must be in alloca address space");
 
         bool NeedCopy = false;
@@ -5021,6 +5038,7 @@ RValue CodeGenFunction::EmitCall(const CGFunctionInfo &CallInfo,
           }
           if (!getLangOpts().OpenCL) {
             if ((ArgInfo.getIndirectByVal() &&
+                !getLangOpts().Cheerp &&
                 (AS != LangAS::Default &&
                  AS != CGM.getASTAllocaAddressSpace()))) {
               NeedCopy = true;
@@ -5058,9 +5076,16 @@ RValue CodeGenFunction::EmitCall(const CGFunctionInfo &CallInfo,
           I->copyInto(*this, AI);
         } else {
           // Skip the extra memcpy call.
+          unsigned AS = CGM.getDataLayout().getAllocaAddrSpace(); 
+          if (getLangOpts().Cheerp) {
+            if (FirstIRArg < IRFuncTy->getNumParams()) {
+              AS = IRFuncTy->getParamType(FirstIRArg)->getPointerAddressSpace();
+            } else {
+              AS = V->getType()->getPointerAddressSpace();
+            }
+          }
           auto *T = llvm::PointerType::getWithSamePointeeType(
-              cast<llvm::PointerType>(V->getType()),
-              CGM.getDataLayout().getAllocaAddrSpace());
+              cast<llvm::PointerType>(V->getType()), AS);
 
           llvm::Value *Val = getTargetHooks().performAddrSpaceCast(
               *this, V, LangAS::Default, CGM.getASTAllocaAddressSpace(), T,
@@ -5080,7 +5105,7 @@ RValue CodeGenFunction::EmitCall(const CGFunctionInfo &CallInfo,
     case ABIArgInfo::Extend:
     case ABIArgInfo::Direct: {
       if (!isa<llvm::StructType>(ArgInfo.getCoerceToType()) &&
-          ArgInfo.getCoerceToType() == ConvertType(info_it->type) &&
+          ArgInfo.getCoerceToType() == CGM.getTypes().ConvertTypeInSection(info_it->type, CallInfo.isAsmJS()) &&
           ArgInfo.getDirectOffset() == 0) {
         assert(NumIRArgs == 1);
         llvm::Value *V;
@@ -5115,11 +5140,19 @@ RValue CodeGenFunction::EmitCall(const CGFunctionInfo &CallInfo,
             V->getType()->isIntegerTy())
           V = Builder.CreateZExt(V, ArgInfo.getCoerceToType());
 
+        // CHEERP: an argument is converted to the address space of the
+        // parameter
+        if (getLangOpts().Cheerp && FirstIRArg < IRFuncTy->getNumParams() &&
+            V->getType()->isPointerTy() &&
+            IRFuncTy->getParamType(FirstIRArg)->isPointerTy())
+          V = EmitCheerpAddrSpaceConversion(
+              V, IRFuncTy->getParamType(FirstIRArg), I->Ty, Loc);
         // If the argument doesn't match, perform a bitcast to coerce it.  This
         // can happen due to trivial type mismatches.
         if (FirstIRArg < IRFuncTy->getNumParams() &&
-            V->getType() != IRFuncTy->getParamType(FirstIRArg))
+            V->getType() != IRFuncTy->getParamType(FirstIRArg)) {
           V = Builder.CreateBitCast(V, IRFuncTy->getParamType(FirstIRArg));
+        }
 
         if (ArgHasMaybeUndefAttr)
           V = Builder.CreateFreeze(V);
@@ -5646,12 +5679,20 @@ RValue CodeGenFunction::EmitCall(const CGFunctionInfo &CallInfo,
 
     case ABIArgInfo::Extend:
     case ABIArgInfo::Direct: {
+      llvm::Value* V = CI;
       llvm::Type *RetIRTy = ConvertType(RetTy);
-      if (RetAI.getCoerceToType() == RetIRTy && RetAI.getDirectOffset() == 0) {
+      llvm::Type *RetAITy = RetAI.getCoerceToType();
+      // CHEERP: NOTE: a returned pointer keeps the address space that the
+      // callee gave it
+      if (getContext().getLangOpts().Cheerp &&
+          RetAITy->isPointerTy() && RetIRTy->isPointerTy() &&
+          RetAITy->getPointerAddressSpace() != RetIRTy->getPointerAddressSpace())
+        return RValue::get(V);
+      if (RetAITy == RetIRTy && RetAI.getDirectOffset() == 0) {
         switch (getEvaluationKind(RetTy)) {
         case TEK_Complex: {
-          llvm::Value *Real = Builder.CreateExtractValue(CI, 0);
-          llvm::Value *Imag = Builder.CreateExtractValue(CI, 1);
+          llvm::Value *Real = Builder.CreateExtractValue(V, 0);
+          llvm::Value *Imag = Builder.CreateExtractValue(V, 1);
           return RValue::getComplex(std::make_pair(Real, Imag));
         }
         case TEK_Aggregate: {
@@ -5662,15 +5703,16 @@ RValue CodeGenFunction::EmitCall(const CGFunctionInfo &CallInfo,
             DestPtr = CreateMemTemp(RetTy, "agg.tmp");
             DestIsVolatile = false;
           }
-          EmitAggregateStore(CI, DestPtr, DestIsVolatile);
+          EmitAggregateStore(V, DestPtr, DestIsVolatile);
           return RValue::getAggregate(DestPtr);
         }
         case TEK_Scalar: {
           // If the argument doesn't match, perform a bitcast to coerce it.  This
           // can happen due to trivial type mismatches.
-          llvm::Value *V = CI;
-          if (V->getType() != RetIRTy)
+          if (V->getType() != RetIRTy) {
             V = Builder.CreateBitCast(V, RetIRTy);
+          }
+
           return RValue::get(V);
         }
         }
@@ -5687,7 +5729,7 @@ RValue CodeGenFunction::EmitCall(const CGFunctionInfo &CallInfo,
 
       // If the value is offset in memory, apply the offset now.
       Address StorePtr = emitAddressAtOffset(*this, DestPtr, RetAI);
-      CreateCoercedStore(CI, StorePtr, DestIsVolatile, *this);
+      CreateCoercedStore(V, StorePtr, DestIsVolatile, *this);
 
       return convertTempToRValue(DestPtr, RetTy, SourceLocation());
     }

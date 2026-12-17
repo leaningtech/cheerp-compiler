@@ -4,7 +4,7 @@
 // Check that santizer check calls have a !dbg location.
 // CHECK: define {{.*}}acquire{{.*}} !dbg
 // CHECK-NOT: define
-// CHECK: call void {{.*}}@__ubsan_handle_type_mismatch_v1
+// CHECK: call{{( addrspace\(.\))?}} void {{.*}}@__ubsan_handle_type_mismatch_v1
 // CHECK-SAME: !dbg
 
 struct SourceLocation {

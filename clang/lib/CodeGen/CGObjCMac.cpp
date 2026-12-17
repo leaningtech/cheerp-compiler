@@ -2194,7 +2194,11 @@ CGObjCCommonMac::EmitMessageSend(CodeGen::CodeGenFunction &CGF,
 
   // Cast function to proper signature
   llvm::Constant *BitcastFn = cast<llvm::Constant>(
-      CGF.Builder.CreateBitCast(Fn.getCallee(), MSI.MessengerType));
+      CGF.Builder.CreateBitCast(
+          Fn.getCallee(),
+          llvm::PointerType::getWithSamePointeeType(
+              MSI.MessengerType,
+              Fn.getCallee()->getType()->getPointerAddressSpace())));
 
   // We don't need to emit a null check to zero out an indirect result if the
   // result is ignored.
@@ -4185,10 +4189,11 @@ CGObjCCommonMac::CreateCStringLiteral(StringRef Name, ObjCLabelType Type,
 
   llvm::Constant *Value =
       llvm::ConstantDataArray::getString(VMContext, Name, NullTerminate);
-  llvm::GlobalVariable *GV =
-      new llvm::GlobalVariable(CGM.getModule(), Value->getType(),
-                               /*isConstant=*/true,
-                               llvm::GlobalValue::PrivateLinkage, Value, Label);
+  llvm::GlobalVariable *GV = new llvm::GlobalVariable(
+      CGM.getModule(), Value->getType(), /*isConstant=*/true,
+      llvm::GlobalValue::PrivateLinkage, Value, Label, /*InsertBefore=*/nullptr,
+      llvm::GlobalVariable::NotThreadLocal,
+      CGM.Int8PtrTy->getPointerAddressSpace());
   if (CGM.getTriple().isOSBinFormatMachO())
     GV->setSection(Section);
   GV->setUnnamedAddr(llvm::GlobalValue::UnnamedAddr::Global);

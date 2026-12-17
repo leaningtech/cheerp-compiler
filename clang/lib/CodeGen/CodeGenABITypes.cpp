@@ -67,7 +67,7 @@ CodeGen::arrangeFreeFunctionCall(CodeGenModule &CGM,
                                  RequiredArgs args) {
   return CGM.getTypes().arrangeLLVMFunctionInfo(
       returnType, /*instanceMethod=*/false, /*chainCall=*/false, argTypes,
-      info, {}, args);
+      info, {}, args, CGM.getTypes().isAsmJS());
 }
 
 ImplicitCXXConstructorArgs
@@ -97,7 +97,8 @@ CodeGen::getImplicitCXXConstructorArgs(CodeGenModule &CGM,
 llvm::FunctionType *
 CodeGen::convertFreeFunctionType(CodeGenModule &CGM, const FunctionDecl *FD) {
   assert(FD != nullptr && "Expected a non-null function declaration!");
-  llvm::Type *T = CGM.getTypes().ConvertType(FD->getType());
+  llvm::Type *T = CGM.getTypes().ConvertTypeInSection(
+      FD->getType(), FD->hasAttr<AsmJSAttr>());
 
   if (auto FT = dyn_cast<llvm::FunctionType>(T))
     return FT;

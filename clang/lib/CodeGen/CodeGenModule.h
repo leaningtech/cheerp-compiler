@@ -36,6 +36,7 @@
 #include "llvm/IR/Module.h"
 #include "llvm/IR/ValueHandle.h"
 #include "llvm/Transforms/Utils/SanitizerStats.h"
+#include <limits>
 
 namespace llvm {
 class Module;
@@ -868,7 +869,8 @@ public:
   llvm::GlobalVariable *
   CreateOrReplaceCXXRuntimeVariable(StringRef Name, llvm::Type *Ty,
                                     llvm::GlobalValue::LinkageTypes Linkage,
-                                    unsigned Alignment);
+                                    unsigned Alignment,
+                                    LangAS AddrSpace = LangAS::Default);
 
   llvm::Function *CreateGlobalInitOrCleanUpFunction(
       llvm::FunctionType *ty, const Twine &name, const CGFunctionInfo &FI,
@@ -979,7 +981,10 @@ public:
   unsigned ComputeVirtualBaseIdOffset(const CXXRecordDecl *Derived,
                                const CXXRecordDecl *VBase);
 
-  llvm::Function* GetUserCastIntrinsic(const CastExpr* CE, QualType SrcTy, QualType DestTy);
+  /// llvmDestTy, if given, is the LLVM type of the result instead of the one
+  /// that DestTy converts to.
+  llvm::Function* GetUserCastIntrinsic(const CastExpr* CE, QualType SrcTy, QualType DestTy, llvm::Type* llvmSrcTy,
+                                       llvm::Type* llvmDestTy = nullptr);
 
   llvm::FoldingSet<BlockByrefHelpers> ByrefHelpersCache;
 
@@ -1154,7 +1159,7 @@ public:
   llvm::FunctionCallee
   CreateRuntimeFunction(llvm::FunctionType *Ty, StringRef Name,
                         llvm::AttributeList ExtraAttrs = llvm::AttributeList(),
-                        bool Local = false, bool AssumeConvergent = false);
+                        bool Local = false, bool AssumeConvergent = false, unsigned AS = std::numeric_limits<unsigned>::max());
 
   /// Create a new runtime global variable with the specified type and name.
   llvm::Constant *CreateRuntimeVariable(llvm::Type *Ty,
@@ -1548,7 +1553,7 @@ private:
       StringRef MangledName, llvm::Type *Ty, GlobalDecl D, bool ForVTable,
       bool DontDefer = false, bool IsThunk = false,
       llvm::AttributeList ExtraAttrs = llvm::AttributeList(),
-      ForDefinition_t IsForDefinition = NotForDefinition);
+      ForDefinition_t IsForDefinition = NotForDefinition, unsigned AS = std::numeric_limits<unsigned>::max());
 
   // References to multiversion functions are resolved through an implicitly
   // defined resolver function. This function is responsible for creating

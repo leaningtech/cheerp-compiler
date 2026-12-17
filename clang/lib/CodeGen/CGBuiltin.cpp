@@ -34,6 +34,7 @@
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/Analysis/ValueTracking.h"
+#include "llvm/Cheerp/AddressSpaces.h"
 #include "llvm/Cheerp/Utility.h"
 #include "llvm/IR/DataLayout.h"
 #include "llvm/IR/InlineAsm.h"
@@ -140,8 +141,10 @@ llvm::Constant *CodeGenModule::getBuiltinLibFunction(const FunctionDecl *FD,
       Name = Context.BuiltinInfo.getName(BuiltinID) + 10;
   }
 
+  // CHEERP: NOTE: the library function is in the default section of the
+  // target, whether or not the builtin that names it has a section
   llvm::FunctionType *Ty =
-    cast<llvm::FunctionType>(getTypes().ConvertType(FD->getType()));
+    cast<llvm::FunctionType>(getTypes().ConvertTypeInSection(FD->getType(), getTriple().isCheerpWasm()));
 
   return GetOrCreateLLVMFunction(Name, Ty, D, /*ForVTable=*/false);
 }
@@ -3443,7 +3446,7 @@ RValue CodeGenFunction::EmitBuiltinExpr(const GlobalDecl GD, unsigned BuiltinID,
         QualType returnType=retCE->getType();
         Tys[0] = ConvertType(returnType);
         elementType = ConvertTypeForMem(returnType->getPointeeType());
-        unsigned AS = getContext().getTargetAddressSpace(returnType->getPointeeType().getAddressSpace());
+        unsigned AS = getContext().getCheerpTypeTargetAddressSpace(returnType->getPointeeType(), asmjs);
         CallBase* CB = cheerp::createCheerpAllocate(Builder, nullptr, elementType, Size, AS);
         return RValue::get(CB);
       }
@@ -3454,7 +3457,7 @@ RValue CodeGenFunction::EmitBuiltinExpr(const GlobalDecl GD, unsigned BuiltinID,
         CGM.getContext()
             .toCharUnitsFromBits(TI.getSuitableAlign())
             .getAsAlign();
-    AllocaInst *AI = Builder.CreateAlloca(Builder.getInt8Ty(), Size);
+    AllocaInst *AI = Builder.CreateAlloca(Builder.getInt8Ty(), DefaultAS, Size);
     AI->setAlignment(SuitableAlignmentInBytes);
     if (BuiltinID != Builtin::BI__builtin_alloca_uninitialized)
       initializeAlloca(*this, AI, Size, SuitableAlignmentInBytes);
@@ -3469,7 +3472,7 @@ RValue CodeGenFunction::EmitBuiltinExpr(const GlobalDecl GD, unsigned BuiltinID,
     unsigned AlignmentInBits = AlignmentInBitsCI->getZExtValue();
     const Align AlignmentInBytes =
         CGM.getContext().toCharUnitsFromBits(AlignmentInBits).getAsAlign();
-    AllocaInst *AI = Builder.CreateAlloca(Builder.getInt8Ty(), Size);
+    AllocaInst *AI = Builder.CreateAlloca(Builder.getInt8Ty(), DefaultAS, Size);
     AI->setAlignment(AlignmentInBytes);
     if (BuiltinID != Builtin::BI__builtin_alloca_with_align_uninitialized)
       initializeAlloca(*this, AI, Size, AlignmentInBytes);
@@ -5490,6 +5493,11 @@ RValue CodeGenFunction::EmitBuiltinExpr(const GlobalDecl GD, unsigned BuiltinID,
       // If the intrinsic arg type is different from the builtin arg type
       // we need to do a bit cast.
       llvm::Type *PTy = FTy->getParamType(i);
+      if (getLangOpts().Cheerp && PTy->isPointerTy() &&
+          ArgValue->getType()->isPointerTy())
+        ArgValue = EmitCheerpAddrSpaceConversion(ArgValue, PTy,
+                                                 E->getArg(i)->getType(),
+                                                 E->getArg(i)->getExprLoc());
       if (PTy != ArgValue->getType()) {
         // XXX - vector of pointers?
         if (auto *PtrTy = dyn_cast<llvm::PointerType>(PTy)) {
@@ -12760,10 +12768,10 @@ Value *CodeGenFunction::EmitCheerpBuiltinExpr(unsigned BuiltinID,
         CGM.getDiags().Report(E->getBeginLoc(), diag::err_cheerp_alloc_requires_cast);
         return 0;
       }
-      AS = getContext().getTargetAddressSpace(E->getType()->getPointeeType().getAddressSpace());
+      AS = (unsigned)cheerp::CheerpAS::Wasm;
     } else {
       elementType = ConvertTypeForMem(retCE->getType()->getPointeeType());
-      AS = getContext().getTargetAddressSpace(retCE->getType()->getPointeeType().getAddressSpace());
+      AS = getContext().getCheerpTypeTargetAddressSpace(retCE->getType()->getPointeeType(), asmjs);
     }
     llvm::Constant* Malloc = nullptr;
     // in Wasm, we pass the original allocation function as argument 0
@@ -12789,10 +12797,10 @@ Value *CodeGenFunction::EmitCheerpBuiltinExpr(unsigned BuiltinID,
         CGM.getDiags().Report(E->getBeginLoc(), diag::err_cheerp_alloc_requires_cast);
         return 0;
       }
-      AS = getContext().getTargetAddressSpace(E->getType()->getPointeeType().getAddressSpace());
+      AS = (unsigned)cheerp::CheerpAS::Wasm;
     } else {
       elementType = ConvertTypeForMem(retCE->getType()->getPointeeType());
-      AS = getContext().getTargetAddressSpace(retCE->getType()->getPointeeType().getAddressSpace());
+      AS = getContext().getCheerpTypeTargetAddressSpace(retCE->getType()->getPointeeType(), asmjs);
     }
     llvm::Constant* Malloc = nullptr;
     // in Wasm, we pass the original allocation function as argument 0
@@ -12873,7 +12881,7 @@ Value *CodeGenFunction::EmitCheerpBuiltinExpr(unsigned BuiltinID,
       Builder.CreateCondBr(opIsNull, mallocBlock, reallocBlock);
       Builder.SetInsertPoint(mallocBlock);
 
-      unsigned AS = getContext().getTargetAddressSpace(reallocType->getPointeeType().getAddressSpace());
+      unsigned AS = getContext().getCheerpTypeTargetAddressSpace(reallocType->getPointeeType(), asmjs);
       CallBase* mallocRet = cheerp::createCheerpAllocate(Builder, nullptr, elementType, Ops[1], AS);
       Builder.CreateBr(endBlock);
       Builder.SetInsertPoint(reallocBlock);
@@ -12906,8 +12914,12 @@ Value *CodeGenFunction::EmitCheerpBuiltinExpr(unsigned BuiltinID,
     // in Wasm, we pass the original deallocation function as argument 0
     // For free, we always pass this argument unless the element type is a genericjs struct,
     // because the pointer may have come from Wasm originally
-    if (asmjs || (elementType && elementType->isStructTy() && !cast<llvm::StructType>(elementType)->hasAsmJS())) {
-      Free = cast<llvm::Constant>(CGM.getModule().getOrInsertFunction("free", VoidTy, Int8PtrTy).getCallee());
+    bool isGenericJSStruct = elementType && elementType->isStructTy() && !cast<llvm::StructType>(elementType)->hasAsmJS();
+    if (asmjs || !isGenericJSStruct) {
+
+      // NOTE: free is in the default section of the target, like the rest of the runtime library
+      Free = cheerp::getOrCreateFunction(CGM.getModule(), llvm::FunctionType::get(VoidTy, {Int8PtrTy}, false), "free",
+                                         cheerp::CheerpAS(cheerp::getCheerpFunctionAS(DefaultAS)));
     }
     llvm::CallBase* CB = cheerp::createCheerpDeallocate(Builder, Free, elementType, Ops[0]);
     return CB;

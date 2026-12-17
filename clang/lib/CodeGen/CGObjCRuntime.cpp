@@ -64,11 +64,13 @@ LValue CGObjCRuntime::EmitValueForIvarAtOffset(CodeGen::CodeGenFunction &CGF,
   QualType IvarTy =
       Ivar->getUsageType(ObjectPtrTy).withCVRQualifiers(CVRQualifiers);
   llvm::Type *LTy = CGF.CGM.getTypes().ConvertTypeForMem(IvarTy);
-  llvm::Value *V = CGF.Builder.CreateBitCast(BaseValue, CGF.Int8PtrTy);
+  unsigned AS = BaseValue->getType()->getPointerAddressSpace();
+  llvm::Value *V =
+      CGF.Builder.CreateBitCast(BaseValue, CGF.Int8Ty->getPointerTo(AS));
   V = CGF.Builder.CreateInBoundsGEP(CGF.Int8Ty, V, Offset, "add.ptr");
 
   if (!Ivar->isBitField()) {
-    V = CGF.Builder.CreateBitCast(V, llvm::PointerType::getUnqual(LTy));
+    V = CGF.Builder.CreateBitCast(V, LTy->getPointerTo(AS));
     LValue LV = CGF.MakeNaturalAlignAddrLValue(V, IvarTy);
     return LV;
   }
@@ -264,7 +266,8 @@ void CGObjCRuntime::EmitTryCatchStmt(CodeGenFunction &CGF,
     // Bind the catch parameter if it exists.
     if (const VarDecl *CatchParam = Handler.Variable) {
       llvm::Type *CatchType = CGF.ConvertType(CatchParam->getType());
-      llvm::Value *CastExn = CGF.Builder.CreateBitCast(Exn, CatchType);
+      llvm::Value *CastExn =
+          CGF.Builder.CreatePointerBitCastOrAddrSpaceCast(Exn, CatchType);
 
       CGF.EmitAutoVarDecl(*CatchParam);
       EmitInitOfCatchParam(CGF, CastExn, CatchParam);

@@ -1166,6 +1166,10 @@ void Sema::ActOnPragmaCheerpEnv(LangOptions::CheerpDefaultEnvMode Mode, SourceLo
   if (Mode == LangOptions::CheerpDefaultEnvMode::GenericJS) {
     CurCheerpFallbackAS = LangAS::cheerp_genericjs;
   } else if (Mode == LangOptions::CheerpDefaultEnvMode::Wasm) {
+    if (PragmaLoc.isValid() &&
+        Context.getTargetInfo().getTriple().isCheerpGenericJS())
+      Diag(PragmaLoc, diag::err_cheerp_wasm_on_genericjs_target)
+          << "'#pragma cheerp env wasm'";
     CurCheerpFallbackAS = LangAS::cheerp_wasm;
   } else {
     CurCheerpFallbackAS = LangAS::Default;

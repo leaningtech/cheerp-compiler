@@ -1692,8 +1692,9 @@ Value *SCEVExpander::visitGEPPointer(const SCEVGEPPointer *S) {
     }
     gepType = sTy;
   }
-  if (ptrVal->getType() != gepType->getPointerTo())
-    ptrVal = Builder.CreateBitCast(ptrVal, gepType->getPointerTo());
+  Type* gepPtrType = gepType->getPointerTo(ptrVal->getType()->getPointerAddressSpace());
+  if (ptrVal->getType() != gepPtrType)
+    ptrVal = Builder.CreateBitCast(ptrVal, gepPtrType);
   Value *GEP = Builder.CreateGEP(gepType, ptrVal, GepIndices, "safescevgep");
   rememberInstruction(GEP);
   return GEP;

@@ -199,8 +199,10 @@ protected:
   llvm::Constant *MakeConstantString(StringRef Str, const char *Name = "") {
     ConstantAddress Array =
         CGM.GetAddrOfConstantCString(std::string(Str), Name);
-    return llvm::ConstantExpr::getGetElementPtr(Array.getElementType(),
-                                                Array.getPointer(), Zeros);
+    llvm::Constant *Str0 = llvm::ConstantExpr::getGetElementPtr(
+        Array.getElementType(), Array.getPointer(), Zeros);
+    return llvm::ConstantExpr::getPointerBitCastOrAddrSpaceCast(Str0,
+                                                                PtrToInt8Ty);
   }
 
   /// Emits a linkonce_odr string, whose name is the prefix followed by the

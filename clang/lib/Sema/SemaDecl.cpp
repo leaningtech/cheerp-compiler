@@ -2470,6 +2470,11 @@ NamedDecl *Sema::LazilyCreateBuiltin(IdentifierInfo *II, unsigned ID,
 
   FunctionDecl *New = CreateBuiltin(II, R, ID, Loc);
   RegisterLocallyScopedExternCDecl(New, S);
+  // CHEERP: NOTE: a builtin of the language can end up as a call to the
+  // runtime library, which is in the default section of the target. A builtin
+  // of the Cheerp target is an operation, not a function, and has no section
+  if (!Context.BuiltinInfo.isTSBuiltin(ID))
+    InjectCheerpDefaultModeAttr(New);
 
   // TUScope is the translation-unit scope to insert this function into.
   // FIXME: This is hideous. We need to teach PushOnScopeChains to
