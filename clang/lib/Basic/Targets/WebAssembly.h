@@ -250,8 +250,9 @@ public:
     // With the default (long) size_t and uintptr_t would be different types
     PtrDiffType = SignedInt;
     IntPtrType = SignedInt;
-    // We define these as 32-bit for now, since AsmJS cannot handle 64-bit atomic operations currently.
-    MaxAtomicPromoteWidth = MaxAtomicInlineWidth = 32;
+    // WebAssembly has 64-bit atomic instructions. AsmJS cannot express them, but
+    // we do not support threads there: atomics are plain accesses in that case.
+    MaxAtomicPromoteWidth = MaxAtomicInlineWidth = 64;
 
     // Use 32-bit integers for two separated bit fields.
     UseBitFieldTypeAlignment = true;
