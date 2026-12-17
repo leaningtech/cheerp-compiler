@@ -700,6 +700,82 @@ static const Type *isSingleElementStruct(QualType T, ASTContext &Context) {
   return Found;
 }
 
+static bool cheerpSingleElementImpl(ASTContext &Context, QualType T,
+                                    QualType &Element) {
+  const RecordType *RT = T->getAs<RecordType>();
+  if (!RT)
+    return false;
+  const RecordDecl *RD = RT->getDecl();
+  // genericjs represents unions differently from classes, and a byte layout
+  // class has no typed fields to load from. Both stay indirect.
+  if (RD->isUnion() || RD->isByteLayout() || RD->hasFlexibleArrayMember())
+    return false;
+
+  bool Found = false;
+  if (const auto *CXXRD = dyn_cast<CXXRecordDecl>(RD)) {
+    // A class with a vtable pointer is never trivially copyable, so the C++
+    // ABI already made it indirect. Do not depend on that.
+    if (CXXRD->isDynamicClass())
+      return false;
+    for (const auto &I : CXXRD->bases()) {
+      if (isEmptyRecord(Context, I.getType(), true))
+        continue;
+      if (Found)
+        return false;
+      if (!cheerpSingleElementImpl(Context, I.getType(), Element))
+        return false;
+      Found = true;
+    }
+  }
+
+  for (const auto *FD : RD->fields()) {
+    if (isEmptyField(Context, FD, true))
+      continue;
+    // A bit-field is not a value that can be loaded with the type of the
+    // field.
+    if (Found || FD->isBitField())
+      return false;
+
+    QualType FT = FD->getType();
+    while (const ConstantArrayType *AT = Context.getAsConstantArrayType(FT)) {
+      if (AT->getSize().getZExtValue() != 1)
+        return false;
+      FT = AT->getElementType();
+    }
+
+    if (FT->getAs<RecordType>()) {
+      if (!cheerpSingleElementImpl(Context, FT, Element))
+        return false;
+    } else {
+      // Only what a function can take as one plain value. A reference is
+      // left out because an lvalue of the field names the referenced object
+      // and not the field; a member function pointer is a pair.
+      if (!CodeGenFunction::hasScalarEvaluationKind(FT) ||
+          FT->isReferenceType() || FT->isMemberFunctionPointerType() ||
+          FT->isAtomicType() || FT->isBitIntType())
+        return false;
+      Element = FT;
+    }
+    Found = true;
+  }
+  return Found;
+}
+
+/// Cheerp: Whether \p T is a class that holds exactly one scalar, possibly
+/// inside base classes, nested classes and arrays of one element, and nothing
+/// else but empty bases and fields. Such a class is passed and returned as
+/// that scalar, of type \p Element. CGCall reaches the element with the field
+/// accesses of EnterStructPointerForCoercedAccess, so only layouts that it
+/// can enter may be accepted here.
+static bool getCheerpSingleElement(ASTContext &Context, QualType T,
+                                   QualType &Element) {
+  if (!cheerpSingleElementImpl(Context, T, Element))
+    return false;
+  // As upstream: not if the class has padding beyond its element (an
+  // alignment attribute, for example).
+  return Context.getTypeSize(Element) == Context.getTypeSize(T);
+}
+
 namespace {
 Address EmitVAArgInstr(CodeGenFunction &CGF, Address VAListAddr, QualType Ty,
                        const ABIArgInfo &AI) {
@@ -10220,16 +10296,23 @@ public:
 
   bool classifyForFunctionType(QualType Ty, bool IsReturn,
                                ABIArgInfo &AI) const override {
-    if (Ty->isVoidType() || !Ty->isIncompleteType()) {
-      // The C++ ABI only makes more classes indirect (computeInfo).
-      AI = IsReturn ? classifyReturnType(Ty) : classifyArgumentType(Ty);
+    // This gives the type of a pointer to a function, which must not depend
+    // on the layout of the classes in the signature: a class may be
+    // incomplete in one translation unit and complete in another, and both
+    // must agree on the type of a struct that holds such a pointer. So every
+    // class is indirect here, also the ones that the calling convention
+    // passes as their only element or ignores (classifyTransparentRecord).
+    // Calls and functions use the type of the convention and cast.
+    if (Ty->isRecordType()) {
+      AI = IsReturn && isReturnedDirectly(Ty)
+               ? ABIArgInfo::getDirect()
+               : ABIArgInfo::getIndirect(CharUnits::One());
       return true;
     }
-    // Any other aggregate is indirect, whatever its layout: the layout only
-    // chooses byval and the alignment, not the LLVM type.
-    if (!Ty->isRecordType() || (IsReturn && isReturnedDirectly(Ty)))
+    if (!Ty->isVoidType() && Ty->isIncompleteType())
       return false;
-    AI = ABIArgInfo::getIndirect(CharUnits::One());
+    AI = IsReturn ? DefaultABIInfo::classifyReturnType(Ty)
+                  : DefaultABIInfo::classifyArgumentType(Ty);
     return true;
   }
 
@@ -10243,12 +10326,54 @@ private:
     }
     return false;
   }
+
+  /// A class that can be passed in registers and holds a single scalar is
+  /// passed and returned as that scalar, and one that holds nothing is
+  /// ignored, as in upstream's WebAssembly ABI. Returns false for anything
+  /// else, which stays indirect. Differences from upstream: unions, byte
+  /// layout classes, bit-fields and reference members are left out
+  /// (getCheerpSingleElement), because CGCall must reach the element with
+  /// field accesses: genericjs has no pointer casts.
+  bool classifyTransparentRecord(QualType Ty, ABIArgInfo &AI) const {
+    const RecordType *RT = Ty->getAs<RecordType>();
+    if (!RT)
+      return false;
+    if (getRecordArgABI(Ty, getCXXABI()) != CGCXXABI::RAA_Default)
+      return false;
+    if (isEmptyRecord(getContext(), Ty, true)) {
+      AI = ABIArgInfo::getIgnore();
+      return true;
+    }
+    QualType Element;
+    if (!getCheerpSingleElement(getContext(), Ty, Element))
+      return false;
+    // A pointer in a class that lives in linear memory is an address, and
+    // genericjs code can hold such a class. As an argument of a genericjs
+    // function the pointer would become a genericjs pointer (an object and
+    // an offset), which cannot be stored back into the class. So these stay
+    // indirect, unless the target has no genericjs side at all. The rule
+    // cannot depend on which side the function is, both sides call it.
+    if (RT->getDecl()->hasAttr<AsmJSAttr>() &&
+        !getTarget().getTriple().isCheerpWasmStandalone() &&
+        (Element->isAnyPointerType() || Element->isBlockPointerType() ||
+         Element->isFunctionPointerType() || Element->isNullPtrType()))
+      return false;
+    AI = ABIArgInfo::getDirect(CGT.ConvertType(Element));
+    return true;
+  }
+
   ABIArgInfo classifyReturnType(QualType RetTy) const {
     if (isReturnedDirectly(RetTy))
       return ABIArgInfo::getDirect();
+    ABIArgInfo AI;
+    if (classifyTransparentRecord(RetTy, AI))
+      return AI;
     return DefaultABIInfo::classifyReturnType(RetTy);
   };
   ABIArgInfo classifyArgumentType(QualType Ty) const {
+    ABIArgInfo AI;
+    if (classifyTransparentRecord(Ty, AI))
+      return AI;
     return DefaultABIInfo::classifyArgumentType(Ty);
   };
 
@@ -10258,8 +10383,15 @@ private:
   void computeInfo(CGFunctionInfo &FI) const override {
     if (!getCXXABI().classifyReturnType(FI))
       FI.getReturnInfo() = classifyReturnType(FI.getReturnType());
-    for (auto &Arg : FI.arguments())
-      Arg.info = classifyArgumentType(Arg.type);
+    // A class passed through "..." keeps the indirect convention: va_arg
+    // (DefaultABIInfo::EmitVAArg) expects a pointer to the copy there.
+    unsigned ArgNo = 0;
+    for (auto &Arg : FI.arguments()) {
+      bool Required = !FI.isVariadic() || ArgNo < FI.getNumRequiredArgs();
+      Arg.info = Required ? classifyArgumentType(Arg.type)
+                          : DefaultABIInfo::classifyArgumentType(Arg.type);
+      ArgNo++;
+    }
   }
 };
 

@@ -1231,6 +1231,17 @@ EnterStructPointerForCoercedAccess(Address SrcPtr,
   // GEP into the first element.
   SrcPtr = CGF.Builder.CreateStructGEP(SrcPtr, 0, "coerce.dive");
 
+  // Cheerp: Also enter arrays of one element. Upstream leaves them to the
+  // pointer cast of its callers, which genericjs cannot do, and our ABI
+  // passes a class that holds such an array as the element. We only do this
+  // on Cheerp to keep the IR of the other targets as upstream has it.
+  if (CGF.getTarget().getTriple().isCheerp())
+    while (auto *ATy = dyn_cast<llvm::ArrayType>(SrcPtr.getElementType())) {
+      if (ATy->getNumElements() != 1)
+        break;
+      SrcPtr = CGF.Builder.CreateConstArrayGEP(SrcPtr, 0, "coerce.dive");
+    }
+
   // If the first element is a struct, recurse.
   llvm::Type *SrcTy = SrcPtr.getElementType();
   if (llvm::StructType *SrcSTy = dyn_cast<llvm::StructType>(SrcTy))

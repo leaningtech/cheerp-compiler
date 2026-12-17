@@ -463,12 +463,6 @@ llvm::Type *CodeGenTypes::ConvertFunctionTypeInternal(QualType QFT) {
 
     // Otherwise, we're good to go, go ahead and convert it.
     ResultType = GetFunctionType(*FI);
-    // Cheerp: The type without the arrangement must be the same.
-    assert([&] {
-      llvm::FunctionType *T = GetFunctionTypeWithoutArrangement(
-          CanQual<FunctionType>::CreateUnsafe(QualType(FT, 0)));
-      return !T || T == ResultType;
-    }());
   }
 
   RecordsBeingLaidOut.erase(Ty);
