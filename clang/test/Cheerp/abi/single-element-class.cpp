@@ -16,6 +16,10 @@ struct UShort { unsigned short v; };
 enum Color : unsigned char { Red };
 struct Enum { Color v; };
 struct Ptr { int *p; };
+namespace std { inline namespace __1 {
+struct wrapper { int *p; };
+namespace chrono { struct handle { void *p; }; }
+} }
 struct Empty {};
 struct Base { int *p; };
 struct Derived : Empty, Base {};
@@ -74,6 +78,14 @@ Enum fEnum(Enum a) { return a; }
 // indirect.
 // MIXED: define{{.*}} void @_Z4fPtr3Ptr(%struct._Z3Ptr* noalias sret(%struct._Z3Ptr) align {{[0-9]+}} %agg.result, %struct._Z3Ptr* noalias noundef align {{[0-9]+}} %a)
 Ptr fPtr(Ptr a) { return a; }
+// The standalone targets link the libraries of the target with both sides,
+// so a class of the std namespace stays indirect there too (a workaround
+// until pointers are told apart by address space).
+// WASM: define{{.*}} void @_Z7fStdPtrNSt3__17wrapperE(%struct._ZNSt3__17wrapperE* noalias sret(%struct._ZNSt3__17wrapperE) align {{[0-9]+}} %agg.result, %struct._ZNSt3__17wrapperE* noalias noundef align {{[0-9]+}} %a)
+// JS: define{{.*}} i32* @_Z7fStdPtrNSt3__17wrapperE(i32* %a.coerce)
+std::wrapper fStdPtr(std::wrapper a) { return a; }
+// WASM: define{{.*}} void @_Z10fStdNestedNSt3__16chrono6handleE(%struct._ZNSt3__16chrono6handleE* noalias sret(%struct._ZNSt3__16chrono6handleE) align {{[0-9]+}} %agg.result, %struct._ZNSt3__16chrono6handleE* noalias noundef align {{[0-9]+}} %a)
+std::chrono::handle fStdNested(std::chrono::handle a) { return a; }
 // CHECK: define{{.*}} void @_Z6fEmpty5EmptyiS_(i32 noundef %b)
 Empty fEmpty(Empty a, int b, Empty c) { return a; }
 // The element in a base class is the first field of the derived class too.

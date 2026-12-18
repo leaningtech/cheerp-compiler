@@ -10327,6 +10327,15 @@ private:
     return false;
   }
 
+  /// Whether \p D is declared in the std namespace, at any depth (a member
+  /// class, std::chrono, the inline versioning namespace).
+  static bool isInStdNamespace(const Decl *D) {
+    for (const DeclContext *DC = D->getDeclContext(); DC; DC = DC->getParent())
+      if (DC->isStdNamespace())
+        return true;
+    return false;
+  }
+
   /// A class that can be passed in registers and holds a single scalar is
   /// passed and returned as that scalar, and one that holds nothing is
   /// ignored, as in upstream's WebAssembly ABI. Returns false for anything
@@ -10348,15 +10357,23 @@ private:
     if (!getCheerpSingleElement(getContext(), Ty, Element))
       return false;
     // A pointer in a class that lives in linear memory is an address, and
-    // genericjs code can hold such a class. As an argument of a genericjs
-    // function the pointer would become a genericjs pointer (an object and
-    // an offset), which cannot be stored back into the class. So these stay
-    // indirect, unless the target has no genericjs side at all. The rule
-    // cannot depend on which side the function is, both sides call it.
+    // genericjs code can hold such a class and take it as an argument. There
+    // the argument would be a genericjs pointer (an object and an offset),
+    // which cannot be stored back into the class. The rule cannot depend on
+    // which side the function is, both sides call it. So these classes stay
+    // indirect, unless the target has no genericjs side (CheerpOS, WASI).
+    //
+    // The classes of the std namespace stay indirect there too. This is a
+    // workaround, and an ugly one: the standalone targets link the libraries
+    // that are built for the target with both sides, so the two must agree on
+    // every class that crosses the boundary of a library, and we approximate
+    // those classes with the std namespace. The proper fix is to tell the two
+    // kinds of pointers apart with address spaces, and then this rule goes.
     if (RT->getDecl()->hasAttr<AsmJSAttr>() &&
-        !getTarget().getTriple().isCheerpWasmStandalone() &&
         (Element->isAnyPointerType() || Element->isBlockPointerType() ||
-         Element->isFunctionPointerType() || Element->isNullPtrType()))
+         Element->isFunctionPointerType() || Element->isNullPtrType()) &&
+        (!getTarget().getTriple().isCheerpWasmStandalone() ||
+         isInStdNamespace(RT->getDecl())))
       return false;
     AI = ABIArgInfo::getDirect(CGT.ConvertType(Element));
     return true;
