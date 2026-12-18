@@ -108,6 +108,16 @@ llvm::Type *CodeGenTypes::ConvertTypeForMem(QualType T, bool ForBitField) {
 
   llvm::Type *R = ConvertType(T);
 
+  // Cheerp: A function type that depends on an incomplete class cannot be
+  // converted yet and ConvertType gives a placeholder. In memory, which for a
+  // function type means behind a pointer or a reference, we want the type
+  // that we can build without the layout of the class, so that the pointer
+  // type does not change when the class is completed.
+  if (T->isFunctionType() && !R->isFunctionTy()) {
+    assert(cast<llvm::StructType>(R)->isOpaque());
+    return ConvertPointeeFunctionType(T);
+  }
+
   // Check for the boolean vector case.
   if (T->isExtVectorBoolType()) {
     auto *FixedVT = cast<llvm::FixedVectorType>(R);
@@ -708,10 +718,6 @@ llvm::Type *CodeGenTypes::ConvertType(QualType T) {
     const ReferenceType *RTy = cast<ReferenceType>(Ty);
     QualType ETy = RTy->getPointeeType();
     llvm::Type *PointeeType = ConvertTypeForMem(ETy);
-    if (ETy->isFunctionType() && !PointeeType->isFunctionTy()) {
-      assert(cast<llvm::StructType>(PointeeType)->isOpaque());
-      PointeeType = ConvertPointeeFunctionType(ETy);
-    }
     unsigned AS = Context.getTargetAddressSpace(ETy);
     ResultType = llvm::PointerType::get(PointeeType, AS);
     break;
@@ -722,10 +728,6 @@ llvm::Type *CodeGenTypes::ConvertType(QualType T) {
     llvm::Type *PointeeType = ConvertTypeForMem(ETy);
     if (PointeeType->isVoidTy())
       PointeeType = llvm::Type::getInt8Ty(getLLVMContext());
-    else if (ETy->isFunctionType() && !PointeeType->isFunctionTy()) {
-      assert(cast<llvm::StructType>(PointeeType)->isOpaque());
-      PointeeType = ConvertPointeeFunctionType(ETy);
-    }
 
     unsigned AS = Context.getTargetAddressSpace(ETy);
 
