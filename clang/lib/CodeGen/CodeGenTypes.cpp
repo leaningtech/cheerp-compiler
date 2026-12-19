@@ -106,7 +106,23 @@ llvm::Type *CodeGenTypes::ConvertTypeForMem(QualType T, bool ForBitField) {
                                 MT->getNumRows() * MT->getNumColumns());
   }
 
+  // Cheerp: A function type "in memory" is the pointee of a pointer or
+  // reference to the function, and that is not always the type of the
+  // function itself. With a class by value the pointee is the type that does
+  // not depend on the layout of the class (GetCanonicalPointeeFunctionType).
+  if (T->isFunctionType())
+    if (llvm::FunctionType *FT = GetCanonicalPointeeFunctionType(T))
+      return FT;
+
   llvm::Type *R = ConvertType(T);
+
+  // What is left are function types that cannot be converted for another
+  // reason, an incomplete enum for example. ConvertType gives a placeholder
+  // for them and the pointee is what we can build without the missing type.
+  if (T->isFunctionType() && !R->isFunctionTy()) {
+    assert(cast<llvm::StructType>(R)->isOpaque());
+    return ConvertPointeeFunctionType(T);
+  }
 
   // Check for the boolean vector case.
   if (T->isExtVectorBoolType()) {
@@ -340,17 +356,49 @@ static llvm::Type *getTypeForFormat(llvm::LLVMContext &VMContext,
   llvm_unreachable("Unknown float format!");
 }
 
+/// Cheerp: The pointee type of a pointer or reference to the function type
+/// \p FT if the pointer does not have the type of the function itself, nullptr
+/// if it does.
+///
+/// A class that holds a single scalar is passed as that scalar, so the LLVM
+/// type of a function depends on the layout of the classes it takes or
+/// returns by value. A class can be incomplete where a pointer to such a
+/// function is converted (a member of a struct, for example) and complete in
+/// another translation unit, and we have typed pointers: the struct would get
+/// two LLVM types, and the link would cast between them. So a pointer to a
+/// function with any class by value always has the pointee that passes every
+/// class indirectly, which needs no layout. The function and the call have
+/// the type of the calling convention, and the pointer is cast where it is
+/// made from a function and where it is called. That cast costs nothing in
+/// either backend, but the pointee no longer says how to call the function.
+/// ConvertTypeForMem of a function type gives this type and ConvertType the
+/// type of the function.
+llvm::FunctionType *CodeGenTypes::GetCanonicalPointeeFunctionType(QualType FT) {
+  if (!CGM.getTriple().isCheerp())
+    return nullptr;
+  const auto *CFT = cast<FunctionType>(Context.getCanonicalType(FT));
+  bool HasRecord = CFT->getReturnType()->isRecordType();
+  if (const auto *FPT = dyn_cast<FunctionProtoType>(CFT))
+    for (QualType Param : FPT->param_types())
+      HasRecord |= Param->isRecordType();
+  if (!HasRecord)
+    return nullptr;
+  // Null for what the ABI cannot classify without a layout, an incomplete
+  // enum for example. The pointee is then as upstream: the type of the
+  // function if it can be converted here, and a placeholder otherwise.
+  return GetFunctionTypeWithoutArrangement(
+      CanQual<FunctionType>::CreateUnsafe(QualType(CFT, 0)));
+}
+
 /// The pointee type of a pointer or reference to a function type that cannot
 /// be converted yet.
 llvm::Type *CodeGenTypes::ConvertPointeeFunctionType(QualType FT) {
   // Cheerp: The LLVM type may not need the arrangement. With void () instead,
   // a struct with a member of this type would get an LLVM type that depends
   // on the translation unit.
-  if (const auto *FPT = dyn_cast<FunctionProtoType>(
-          Context.getCanonicalType(FT).getTypePtr()))
-    if (llvm::FunctionType *T = GetFunctionTypeWithoutArrangement(
-            CanQual<FunctionProtoType>::CreateUnsafe(QualType(FPT, 0))))
-      return T;
+  if (llvm::FunctionType *T = GetFunctionTypeWithoutArrangement(
+          CanQual<FunctionType>::CreateUnsafe(Context.getCanonicalType(FT))))
+    return T;
   return llvm::FunctionType::get(CGM.VoidTy, false);
 }
 
@@ -415,15 +463,6 @@ llvm::Type *CodeGenTypes::ConvertFunctionTypeInternal(QualType QFT) {
 
     // Otherwise, we're good to go, go ahead and convert it.
     ResultType = GetFunctionType(*FI);
-    // Cheerp: The type without the arrangement must be the same.
-    assert([&] {
-      const auto *FPT = dyn_cast<FunctionProtoType>(FT);
-      llvm::FunctionType *T =
-          FPT ? GetFunctionTypeWithoutArrangement(
-                    CanQual<FunctionProtoType>::CreateUnsafe(QualType(FPT, 0)))
-              : nullptr;
-      return !T || T == ResultType;
-    }());
   }
 
   RecordsBeingLaidOut.erase(Ty);
@@ -708,10 +747,6 @@ llvm::Type *CodeGenTypes::ConvertType(QualType T) {
     const ReferenceType *RTy = cast<ReferenceType>(Ty);
     QualType ETy = RTy->getPointeeType();
     llvm::Type *PointeeType = ConvertTypeForMem(ETy);
-    if (ETy->isFunctionType() && !PointeeType->isFunctionTy()) {
-      assert(cast<llvm::StructType>(PointeeType)->isOpaque());
-      PointeeType = ConvertPointeeFunctionType(ETy);
-    }
     unsigned AS = Context.getTargetAddressSpace(ETy);
     ResultType = llvm::PointerType::get(PointeeType, AS);
     break;
@@ -722,10 +757,6 @@ llvm::Type *CodeGenTypes::ConvertType(QualType T) {
     llvm::Type *PointeeType = ConvertTypeForMem(ETy);
     if (PointeeType->isVoidTy())
       PointeeType = llvm::Type::getInt8Ty(getLLVMContext());
-    else if (ETy->isFunctionType() && !PointeeType->isFunctionTy()) {
-      assert(cast<llvm::StructType>(PointeeType)->isOpaque());
-      PointeeType = ConvertPointeeFunctionType(ETy);
-    }
 
     unsigned AS = Context.getTargetAddressSpace(ETy);
 
