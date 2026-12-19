@@ -146,6 +146,7 @@ namespace TypedBuiltinInstr
 
 #define LLVM_BUILTINS_TO_LOWER_LIST(x) \
 	x(llvm::Intrinsic::log2, "log2f", "log2") \
+	x(llvm::Intrinsic::log10, "log10f", "log10") \
 	x(llvm::Intrinsic::fma, "fmaf", "fma") \
 	x(llvm::Intrinsic::maxnum, "fmaxf", "fmax") \
 	x(llvm::Intrinsic::minnum, "fminf", "fmin") \
@@ -154,6 +155,7 @@ namespace TypedBuiltinInstr
 	x(llvm::Intrinsic::sin, "sinf", "sin") \
 	x(llvm::Intrinsic::cos, "cosf", "cos") \
 	x(llvm::Intrinsic::nearbyint, "nearbyintf", "nearbyint") \
+	x(llvm::Intrinsic::lround, "lroundf", "lround") \
 
 inline bool mayBeLoweredInto(const llvm::Function& F)
 {
@@ -167,7 +169,8 @@ LLVM_BUILTINS_TO_LOWER_LIST(TO_BE_LOWERED_INTO)
 
 inline llvm::Function* functionToLowerInto(const llvm::Function& F, llvm::Module& module)
 {
-	const bool floatType = F.getReturnType()->isFloatTy();
+	// The argument selects the variant, since lround and the like return an integer
+	const bool floatType = F.arg_size() > 0 && F.getFunctionType()->getParamType(0)->isFloatTy();
 	const uint32_t builtinId = F.getIntrinsicID();
 
 	(void)floatType;
@@ -321,7 +324,7 @@ WASM_INTRINSIC_LIST_BUILTIN(WASM_INTRINSIC)
 	case llvm::Intrinsic::fma:
 	case llvm::Intrinsic::rint:
 	case llvm::Intrinsic::nearbyint:
-//	case llvm::Intrinsic::lround:	<-- to be introduced later
+	case llvm::Intrinsic::lround:
 //	case llvm::Intrinsic::llround:	<-- to be introduced later
 //	case llvm::Intrinsic::lrint:	<-- to be introduced later
 //	case llvm::Intrinsic::llrint:	<-- to be introduced later
