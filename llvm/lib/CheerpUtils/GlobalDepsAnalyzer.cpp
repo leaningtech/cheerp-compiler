@@ -801,7 +801,7 @@ bool GlobalDepsAnalyzer::runOnModule( llvm::Module & module )
 	{
 		auto ShouldBeExported = [](const GlobalValue& GV)
 		{
-			return GV.hasDefaultVisibility() && GV.hasExternalLinkage();
+			return !GV.hasHiddenVisibility() && GV.hasExternalLinkage();
 		};
 		for(Function& f: module)
 		{
