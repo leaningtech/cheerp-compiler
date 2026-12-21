@@ -11,6 +11,7 @@
 
 #pragma once
 
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/IR/DataLayout.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IR/PassManager.h"
@@ -45,10 +46,13 @@ public:
 	bool runOnModule(llvm::Module&);
 
 private:
-	std::unordered_map<std::pair<const llvm::Instruction*, const llvm::Instruction*>, bool, pair_hash> equivalenceCache;
+	// Maps each instruction of the first function to the equivalent one in the second
+	typedef llvm::DenseMap<const llvm::Instruction*, const llvm::Instruction*> EquivalentInstructions;
+	EquivalentInstructions equivalentInstructions;
 	uint64_t hashFunction(llvm::Function& F);
 
 	bool equivalentFunction(const llvm::Function* A, const llvm::Function* B);
+	bool equivalentCallee(const llvm::Function* A, const llvm::Function* B);
 	bool equivalentBlock(const llvm::BasicBlock* A, const llvm::BasicBlock* B);
 	bool equivalentInstruction(const llvm::Instruction* A, const llvm::Instruction* B);
 	bool hasSameMetadata(const llvm::Instruction* A, const llvm::Instruction* B);
@@ -66,11 +70,9 @@ private:
 
 	const llvm::DataLayout *DL;
 
-	llvm::SmallSet<const llvm::PHINode*, 16> visitedPhis;
 	std::unordered_map<std::pair<const llvm::Function*, const llvm::Function*>, bool, pair_hash> functionEquivalence;
 	std::unordered_map<const llvm::Function*, bool> externalFunctionMapping;
 	std::vector<llvm::Function*> deleteList;
-	std::unordered_map<const llvm::AllocaInst*, const llvm::AllocaInst*> allocaPairs;
 };
 
 class HashAccumulator64 {
