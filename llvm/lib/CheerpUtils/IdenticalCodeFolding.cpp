@@ -102,13 +102,6 @@ bool IdenticalCodeFolding::equivalentFunction(const llvm::Function* A, const llv
 	llvm::errs() << "function A: " << A->getName() << '\n';
 	llvm::errs() << "function B: " << B->getName() << '\n';
 #endif
-	// Clear up equivalent allocas of previous function
-	allocaPairs.clear();
-
-	// Reset the instruction equivalence map, we can never match against instructions
-	// from other function pairs
-	equivalenceCache.clear();
-
 	// Do not fold wasm/asmjs with generic JS functions.
 	if (A->getSection() != StringRef("asmjs") || B->getSection() != StringRef("asmjs"))
 		return false;
@@ -186,6 +179,24 @@ bool IdenticalCodeFolding::equivalentFunction(const llvm::Function* A, const llv
 	}
 
 	return true;
+}
+
+bool IdenticalCodeFolding::equivalentCallee(const llvm::Function* A, const llvm::Function* B)
+{
+	auto key = std::make_pair(A, B);
+	auto found = functionEquivalence.find(key);
+	if (found != functionEquivalence.end())
+		return found->second;
+
+	// Save the instruction mapping of the callers while we compare the callees,
+	// we still need it for the rest of the callers
+	EquivalentInstructions callerInstructions;
+	std::swap(callerInstructions, equivalentInstructions);
+	const bool equivalent = equivalentFunction(A, B);
+	std::swap(callerInstructions, equivalentInstructions);
+
+	functionEquivalence[key] = equivalent;
+	return equivalent;
 }
 
 bool IdenticalCodeFolding::equivalentBlock(const llvm::BasicBlock* A, const llvm::BasicBlock* B)
@@ -276,17 +287,25 @@ bool IdenticalCodeFolding::equivalentInstruction(const llvm::Instruction* A, con
 	llvm::errs() << "IB: "; B->dump();
 #endif
 
-	auto it = equivalenceCache.find(std::make_pair(A, B));
-	if(it != equivalenceCache.end())
-		return it->second;
+	// Each instruction of A can only be equivalent to a single instruction of B.
+	// Checking that operands compute the same value is not enough: two calls to
+	// the same function are different values, and f(a, b) must not match f(b, a).
+	auto known = equivalentInstructions.find(A);
+	if (known != equivalentInstructions.end())
+		return known->second == B;
 
 	auto CacheAndReturn = [this,A,B](bool ret) {
-		equivalenceCache.insert(std::make_pair(std::make_pair(A,B), ret));
+		if (!ret)
+			equivalentInstructions.erase(A);
 		return ret;
 	};
 
 	if (!A || !B || A->getOpcode() != B->getOpcode())
 		return CacheAndReturn(false);
+
+	// Map the pair before visiting the operands to deal with recursion on PHIs.
+	// The mapping is removed if the instructions turn out to be different.
+	equivalentInstructions[A] = B;
 
 	if (!hasSameMetadata(A, B))
 		return CacheAndReturn(false);
@@ -298,19 +317,9 @@ bool IdenticalCodeFolding::equivalentInstruction(const llvm::Instruction* A, con
 			const AllocaInst* a = cast<AllocaInst>(A);
 			const AllocaInst* b = cast<AllocaInst>(B);
 
-			auto it = allocaPairs.find(a);
-			if (it != allocaPairs.end() && it->second != b)
-				return CacheAndReturn(false);
-
-			const bool equivalent =  equivalentType(a->getAllocatedType(), b->getAllocatedType()) &&
+			return CacheAndReturn(equivalentType(a->getAllocatedType(), b->getAllocatedType()) &&
 				equivalentOperand(a->getArraySize(), b->getArraySize()) &&
-				a->getAlign() == b->getAlign();
-
-			if (equivalent) {
-				allocaPairs[a] = b;
-				allocaPairs[b] = a;
-			}
-			return CacheAndReturn(equivalent);
+				a->getAlign() == b->getAlign());
 		}
 		case Instruction::Unreachable:
 		{
@@ -456,15 +465,7 @@ bool IdenticalCodeFolding::equivalentInstruction(const llvm::Instruction* A, con
 				// Traverse into functions when name does not match.
 				const Function* calledFuncB = cast<CallInst>(B)->getCalledFunction();
 				if (calledFunc != calledFuncB) {
-					auto key = make_pair(calledFunc, calledFuncB);
-					bool equivalent = false;
-					auto found = functionEquivalence.find(key);
-					if (found == functionEquivalence.end()) {
-						equivalent = equivalentFunction(calledFunc, calledFuncB);
-						functionEquivalence[key] = equivalent;
-					} else {
-						equivalent = found->second;
-					}
+					const bool equivalent = equivalentCallee(calledFunc, calledFuncB);
 
 					if (!equivalent)
 						return CacheAndReturn(false);
@@ -475,15 +476,7 @@ bool IdenticalCodeFolding::equivalentInstruction(const llvm::Instruction* A, con
 				auto calledFuncB = cast<Function>(cast<ConstantExpr>(calledValueB)->getOperand(0));
 				// Traverse into functions when name does not match.
 				if (calledFunc != calledFuncB) {
-					auto key = make_pair(calledFunc, calledFuncB);
-					bool equivalent = false;
-					auto found = functionEquivalence.find(key);
-					if (found == functionEquivalence.end()) {
-						equivalent = equivalentFunction(calledFunc, calledFuncB);
-						functionEquivalence[key] = equivalent;
-					} else {
-						equivalent = found->second;
-					}
+					const bool equivalent = equivalentCallee(calledFunc, calledFuncB);
 
 #if DEBUG_VERBOSE
 					llvm::errs() << "function equivalent: " << equivalent << "\n";
@@ -553,13 +546,6 @@ bool IdenticalCodeFolding::equivalentInstruction(const llvm::Instruction* A, con
 		{
 			const PHINode* a = cast<PHINode>(A);
 			const PHINode* b = cast<PHINode>(B);
-
-			// Avoid recursion by marking the PHIs.
-			if (!visitedPhis.insert(a).second)
-				return CacheAndReturn(true);
-			if (visitedPhis.count(b))
-				return CacheAndReturn(false);
-			visitedPhis.insert(b);
 
 			if (a->getNumIncomingValues() != b->getNumIncomingValues())
 				return CacheAndReturn(false);
@@ -1056,12 +1042,13 @@ bool IdenticalCodeFolding::runOnModule(llvm::Module& module)
 				if (i == j || fold.count(functions[j]))
 					continue;
 
-				visitedPhis.clear();
-
 				auto key = make_pair(functions[i], functions[j]);
 				bool equivalent = false;
 				auto found = functionEquivalence.find(key);
 				if (found == functionEquivalence.end()) {
+					// Reset the instruction mapping, we can never match against instructions
+					// from other function pairs
+					equivalentInstructions.clear();
 					equivalent = equivalentFunction(functions[i], functions[j]);
 					functionEquivalence[key] = equivalent;
 				} else {
