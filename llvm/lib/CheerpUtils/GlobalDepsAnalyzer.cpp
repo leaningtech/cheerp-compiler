@@ -432,6 +432,72 @@ bool GlobalDepsAnalyzer::runOnModule( llvm::Module & module )
 						ci->eraseFromParent();
 						continue;
 					}
+					if(II == Intrinsic::sadd_sat)
+					{
+						if (!llcPass || ci->getOperand(0)->getType()->isVectorTy())
+							continue;
+
+						Value* A = ci->getOperand(0);
+						Value* B = ci->getOperand(1);
+						Type* t = A->getType();
+						const unsigned bitWidth = t->getIntegerBitWidth();
+
+						// An overflow happens when A and B have the same sign and the sum has a different one:
+						// overflow = (((A ^ sum) & (B ^ sum)) < 0)
+						Instruction* op = BinaryOperator::CreateAdd(A, B, "sadd_sat_add", ci);
+						Value* ax = BinaryOperator::CreateXor(op, A, "sadd_sat_ax", ci);
+						Value* bx = BinaryOperator::CreateXor(op, B, "sadd_sat_bx", ci);
+						Value* andv = BinaryOperator::CreateAnd(ax, bx, "sadd_sat_and", ci);
+						Instruction* overflow = ICmpInst::Create(Instruction::ICmp, ICmpInst::ICMP_SLT, andv, Constant::getNullValue(t), "sadd_sat_overflow", ci);
+						// The result can only overflow towards the sign of A
+						Instruction* isNeg = ICmpInst::Create(Instruction::ICmp, ICmpInst::ICMP_SLT, A, Constant::getNullValue(t), "sadd_sat_isneg", ci);
+						Instruction* limit = SelectInst::Create(isNeg, ConstantInt::get(t, APInt::getSignedMinValue(bitWidth)),
+										ConstantInt::get(t, APInt::getSignedMaxValue(bitWidth)), "sadd_sat_limit", ci);
+						Instruction* res = SelectInst::Create(overflow, limit, op, "sadd_sat", ci);
+
+						ci->replaceAllUsesWith(res);
+
+						//Set up loop variable, so the next loop will check and possibly expand newCall
+						--instructionIterator;
+						advance = false;
+						assert(&*instructionIterator == res);
+
+						ci->eraseFromParent();
+						continue;
+					}
+					if(II == Intrinsic::ssub_sat)
+					{
+						if (!llcPass || ci->getOperand(0)->getType()->isVectorTy())
+							continue;
+
+						Value* A = ci->getOperand(0);
+						Value* B = ci->getOperand(1);
+						Type* t = A->getType();
+						const unsigned bitWidth = t->getIntegerBitWidth();
+
+						// An overflow happens when A and B have different signs and the difference has a different sign than A:
+						// overflow = (((A ^ B) & (A ^ diff)) < 0)
+						Instruction* op = BinaryOperator::CreateSub(A, B, "ssub_sat_sub", ci);
+						Value* ax = BinaryOperator::CreateXor(A, B, "ssub_sat_ax", ci);
+						Value* bx = BinaryOperator::CreateXor(A, op, "ssub_sat_bx", ci);
+						Value* andv = BinaryOperator::CreateAnd(ax, bx, "ssub_sat_and", ci);
+						Instruction* overflow = ICmpInst::Create(Instruction::ICmp, ICmpInst::ICMP_SLT, andv, Constant::getNullValue(t), "ssub_sat_overflow", ci);
+						// The result can only overflow towards the sign of A
+						Instruction* isNeg = ICmpInst::Create(Instruction::ICmp, ICmpInst::ICMP_SLT, A, Constant::getNullValue(t), "ssub_sat_isneg", ci);
+						Instruction* limit = SelectInst::Create(isNeg, ConstantInt::get(t, APInt::getSignedMinValue(bitWidth)),
+										ConstantInt::get(t, APInt::getSignedMaxValue(bitWidth)), "ssub_sat_limit", ci);
+						Instruction* res = SelectInst::Create(overflow, limit, op, "ssub_sat", ci);
+
+						ci->replaceAllUsesWith(res);
+
+						//Set up loop variable, so the next loop will check and possibly expand newCall
+						--instructionIterator;
+						advance = false;
+						assert(&*instructionIterator == res);
+
+						ci->eraseFromParent();
+						continue;
+					}
 					if(II == Intrinsic::smin)
 					{
 						if (!llcPass || ci->getOperand(0)->getType()->isVectorTy())
@@ -637,6 +703,28 @@ bool GlobalDepsAnalyzer::runOnModule( llvm::Module & module )
 						Value* overflow = ICmpInst::Create(Instruction::ICmp, ICmpInst::ICMP_ULT, add, A, "uadd_with_overflow_overflow", ci);
 
 						ReplaceUsesForOverflow(ci, add, overflow);
+
+						//Set up loop variable, so the next loop will check and possibly expand newCall
+						--instructionIterator;
+						advance = false;
+
+						ci->eraseFromParent();
+						continue;
+					}
+					if(II == Intrinsic::usub_with_overflow)
+					{
+						if (!llcPass)
+							continue;
+
+						Value* A = ci->getOperand(0);
+						Value* B = ci->getOperand(1);
+
+						assert(A->getType()->isIntegerTy());
+						Value* sub = BinaryOperator::CreateSub(A, B, "usub_with_overflow_sub", ci);
+						// An overflow has happened if we subtract more than we have
+						Value* overflow = ICmpInst::Create(Instruction::ICmp, ICmpInst::ICMP_ULT, A, B, "usub_with_overflow_overflow", ci);
+
+						ReplaceUsesForOverflow(ci, sub, overflow);
 
 						//Set up loop variable, so the next loop will check and possibly expand newCall
 						--instructionIterator;
