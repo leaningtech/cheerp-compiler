@@ -37,7 +37,7 @@ using namespace std;
 //#define WASM_DUMP_METHOD_DATA 1
 //#define STRESS_DEFERRED 1
 
-static uint32_t COMPILE_METHOD_LIMIT = 100000;
+static uint32_t COMPILE_METHOD_LIMIT = 1000000;
 
 static inline void encodeF32(float f, WasmBuffer& stream)
 {
