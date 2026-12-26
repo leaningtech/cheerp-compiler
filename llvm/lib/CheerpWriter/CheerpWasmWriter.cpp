@@ -1740,13 +1740,10 @@ void CheerpWasmWriter::compileAggregateElem(WasmBuffer& code, const llvm::Value*
 	{
 		compileGetLocal(code, I, elemIdx);
 	}
-	else if(auto* U = dyn_cast<UndefValue>(v))
+	else if(auto* C = dyn_cast<Constant>(v))
 	{
-		compileOperand(code, U->getAggregateElement(elemIdx));
-	}
-	else if(auto* C = dyn_cast<ConstantStruct>(v))
-	{
-		compileConstant(code, C->getAggregateElement(elemIdx), false);
+		// This covers ConstantStruct, ConstantAggregateZero and undef
+		compileOperand(code, C->getAggregateElement(elemIdx));
 	}
 	else
 	{
