@@ -402,7 +402,7 @@ static llvm::Constant *
 EmitArrayConstant(CodeGenModule &CGM, llvm::ArrayType *DesiredType,
                   llvm::Type *CommonElementType, unsigned ArrayBound,
                   SmallVectorImpl<llvm::Constant *> &Elements,
-                  llvm::Constant *Filler);
+                  llvm::Constant *Filler, bool AsmJS);
 
 llvm::Constant *ConstantAggregateBuilder::buildFrom(
     CodeGenModule &CGM, ArrayRef<llvm::Constant *> Elems,
@@ -414,6 +414,11 @@ llvm::Constant *ConstantAggregateBuilder::buildFrom(
     return llvm::UndefValue::get(DesiredTy);
 
   auto Offset = [&](size_t I) { return Offsets[I] - StartOffset; };
+
+  bool asmjs = false;
+  if(RD) {
+    asmjs = RD->hasAttr<AsmJSAttr>();
+  }
 
   // If we want an array type, see if all the elements are the same type and
   // appropriately spaced.
@@ -442,7 +447,7 @@ llvm::Constant *ConstantAggregateBuilder::buildFrom(
 
     if (CanEmitArray) {
       return EmitArrayConstant(CGM, ATy, CommonType, ATy->getNumElements(),
-                               ArrayElements, Filler);
+                               ArrayElements, Filler, asmjs);
     }
 
     // Can't emit as an array, carry on to emit as a struct.
@@ -520,11 +525,6 @@ llvm::Constant *ConstantAggregateBuilder::buildFrom(
       if (SizeSoFar < DesiredSize)
         PackedElems.push_back(Utils.getPadding(DesiredSize - SizeSoFar));
     }
-  }
-
-  bool asmjs = false;
-  if(RD) {
-    asmjs = RD->hasAttr<AsmJSAttr>();
   }
 
   llvm::StructType *STy = llvm::ConstantStruct::getTypeForElements(
@@ -1105,7 +1105,7 @@ static llvm::Constant *
 EmitArrayConstant(CodeGenModule &CGM, llvm::ArrayType *DesiredType,
                   llvm::Type *CommonElementType, unsigned ArrayBound,
                   SmallVectorImpl<llvm::Constant *> &Elements,
-                  llvm::Constant *Filler) {
+                  llvm::Constant *Filler, bool AsmJS) {
   // Figure out how long the initial prefix of non-zero elements is.
   unsigned NonzeroLength = ArrayBound;
   if (Elements.size() < NonzeroLength && Filler->isNullValue())
@@ -1158,8 +1158,11 @@ EmitArrayConstant(CodeGenModule &CGM, llvm::ArrayType *DesiredType,
   Types.reserve(Elements.size());
   for (llvm::Constant *Elt : Elements)
     Types.push_back(Elt->getType());
+  // CHEERP: The struct stands for an array, it is in linear memory if the array is
   llvm::StructType *SType =
-      llvm::StructType::get(CGM.getLLVMContext(), Types, true);
+      llvm::StructType::get(CGM.getLLVMContext(), Types, true,
+                            /*directBase*/ nullptr, /*isByteLayout*/ false,
+                            AsmJS);
   return llvm::ConstantStruct::get(SType, Elements);
 }
 
@@ -1420,7 +1423,7 @@ public:
     llvm::ArrayType *Desired =
         cast<llvm::ArrayType>(CGM.getTypes().ConvertType(ILE->getType()));
     return EmitArrayConstant(CGM, Desired, CommonElementType, NumElements, Elts,
-                             fillC);
+                             fillC, /*AsmJS*/ false);
   }
 
   llvm::Constant *EmitRecordInitialization(InitListExpr *ILE, QualType T) {
@@ -2575,7 +2578,7 @@ llvm::Constant *ConstantEmitter::tryEmitPrivate(const APValue &Value,
     llvm::ArrayType *Desired =
         cast<llvm::ArrayType>(CGM.getTypes().ConvertType(DestType));
     return EmitArrayConstant(CGM, Desired, CommonElementType, NumElements, Elts,
-                             Filler);
+                             Filler, /*AsmJS*/ false);
   }
   case APValue::MemberPointer:
     return CGM.getCXXABI().EmitMemberPointer(Value, DestType);
