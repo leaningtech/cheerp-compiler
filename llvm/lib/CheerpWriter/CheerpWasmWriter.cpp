@@ -37,7 +37,7 @@ using namespace std;
 //#define WASM_DUMP_METHOD_DATA 1
 //#define STRESS_DEFERRED 1
 
-static uint32_t COMPILE_METHOD_LIMIT = 100000;
+static uint32_t COMPILE_METHOD_LIMIT = 1000000;
 
 static inline void encodeF32(float f, WasmBuffer& stream)
 {
@@ -1740,13 +1740,10 @@ void CheerpWasmWriter::compileAggregateElem(WasmBuffer& code, const llvm::Value*
 	{
 		compileGetLocal(code, I, elemIdx);
 	}
-	else if(auto* U = dyn_cast<UndefValue>(v))
+	else if(auto* C = dyn_cast<Constant>(v))
 	{
-		compileOperand(code, U->getAggregateElement(elemIdx));
-	}
-	else if(auto* C = dyn_cast<ConstantStruct>(v))
-	{
-		compileConstant(code, C->getAggregateElement(elemIdx), false);
+		// This covers ConstantStruct, ConstantAggregateZero and undef
+		compileOperand(code, C->getAggregateElement(elemIdx));
 	}
 	else
 	{
@@ -4281,10 +4278,14 @@ void CheerpWasmWriter::compileBB(WasmBuffer& code, const BasicBlock& BB, const P
 					const llvm::Instruction* next = cast<Instruction>(op);
 					if (registerize.hasRegisters(next))
 					{
-						const uint32_t ID = registerize.getRegisterId(next, 0, edgeContext);
-						if (lastAssignedToRegister.count(ID))
-							localsDependencies[&*I].insert(lastAssignedToRegister[ID]);
-						getLocalFromRegister[ID].push_back(&*I);
+						// An aggregate has a register for each element. We do not track which
+						// elements are actually read, so we consider all of them
+						for (const uint32_t ID : registerize.getAllRegisterIds(next, edgeContext))
+						{
+							if (lastAssignedToRegister.count(ID))
+								localsDependencies[&*I].insert(lastAssignedToRegister[ID]);
+							getLocalFromRegister[ID].push_back(&*I);
+						}
 					}
 					else
 						queue.push_back(next);
@@ -4298,28 +4299,30 @@ void CheerpWasmWriter::compileBB(WasmBuffer& code, const BasicBlock& BB, const P
 		{
 			assert(!isInlineable(*I));
 
-			const uint32_t ID = registerize.getRegisterId(&*I, 0, edgeContext);
-
-			std::vector<const llvm::Instruction*> queue(getLocalFromRegister[ID].begin(), getLocalFromRegister[ID].end());
-			while (!queue.empty())
+			// An aggregate assigns a register for each element
+			for (const uint32_t ID : registerize.getAllRegisterIds(&*I, edgeContext))
 			{
-				const llvm::Instruction* curr = queue.back();
-				queue.pop_back();
-				if (!isInlineable(*curr))
-					localsDependencies[&*I].insert(curr);
-				else
+				std::vector<const llvm::Instruction*> queue(getLocalFromRegister[ID].begin(), getLocalFromRegister[ID].end());
+				while (!queue.empty())
 				{
-					for (const User* User : curr->users())
+					const llvm::Instruction* curr = queue.back();
+					queue.pop_back();
+					if (!isInlineable(*curr))
+						localsDependencies[&*I].insert(curr);
+					else
 					{
-						const llvm::Instruction* next = cast<Instruction>(User);
-						if (!isa<PHINode>(next) && next->getParent() == currentBB)
-							queue.push_back(next);
+						for (const User* User : curr->users())
+						{
+							const llvm::Instruction* next = cast<Instruction>(User);
+							if (!isa<PHINode>(next) && next->getParent() == currentBB)
+								queue.push_back(next);
+						}
 					}
 				}
-			}
-			getLocalFromRegister[ID].clear();
+				getLocalFromRegister[ID].clear();
 
-			lastAssignedToRegister[ID] = &*I;
+				lastAssignedToRegister[ID] = &*I;
+			}
 		}
 
 		if(I->getOpcode()==Instruction::PHI)

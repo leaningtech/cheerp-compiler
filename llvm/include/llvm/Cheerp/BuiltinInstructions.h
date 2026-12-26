@@ -156,6 +156,9 @@ namespace TypedBuiltinInstr
 	x(llvm::Intrinsic::cos, "cosf", "cos") \
 	x(llvm::Intrinsic::nearbyint, "nearbyintf", "nearbyint") \
 	x(llvm::Intrinsic::lround, "lroundf", "lround") \
+	x(llvm::Intrinsic::llround, "llroundf", "llround") \
+	x(llvm::Intrinsic::lrint, "lrintf", "lrint") \
+	x(llvm::Intrinsic::llrint, "llrintf", "llrint") \
 
 inline bool mayBeLoweredInto(const llvm::Function& F)
 {
@@ -325,9 +328,9 @@ WASM_INTRINSIC_LIST_BUILTIN(WASM_INTRINSIC)
 	case llvm::Intrinsic::rint:
 	case llvm::Intrinsic::nearbyint:
 	case llvm::Intrinsic::lround:
-//	case llvm::Intrinsic::llround:	<-- to be introduced later
-//	case llvm::Intrinsic::lrint:	<-- to be introduced later
-//	case llvm::Intrinsic::llrint:	<-- to be introduced later
+	case llvm::Intrinsic::llround:
+	case llvm::Intrinsic::lrint:
+	case llvm::Intrinsic::llrint:
 		return UNSUPPORTED;
 	default:
 		break;
