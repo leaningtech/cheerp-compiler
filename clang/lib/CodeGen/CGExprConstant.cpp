@@ -876,6 +876,19 @@ bool ConstStructBuilder::Build(const APValue &Val, const RecordDecl *RD,
                                const CXXRecordDecl *VTableClass,
                                CharUnits Offset) {
   const ASTRecordLayout &Layout = CGM.getContext().getASTRecordLayout(RD);
+  // CHEERP: The constant must have the type of the record, so we ask its
+  // layout which base or field has been collapsed into the record. Only the
+  // elements of that one are emitted directly here, any other base or field of
+  // class type is a constant of its own type.
+  const CGRecordLayout *cgLayout = CGM.getTarget().isByteAddressable() ?
+      nullptr : &CGM.getTypes().getCGRecordLayout(RD);
+  // The collapsed base is the one with storage that is not an element of the
+  // record. A base without storage is not an element either
+  // (CGRecordLowering::accumulateBases), but it has nothing to initialize.
+  auto isCollapsedBase = [&](const CXXRecordDecl *Base) {
+    return !cgLayout->hasNonVirtualBaseLLVMField(Base) && !Base->isEmpty() &&
+        !CGM.getContext().getASTRecordLayout(Base).getNonVirtualSize().isZero();
+  };
 
   SmallVector<BaseInfo, 8> Bases;
 
@@ -910,7 +923,9 @@ bool ConstStructBuilder::Build(const APValue &Val, const RecordDecl *RD,
       BaseInfo &Base = Bases[I];
 
       bool IsPrimaryBase = Layout.getPrimaryBase() == Base.Decl;
-      if (!CGM.getTarget().isByteAddressable() && I != 0)
+      // CHEERP: A base that is an element of the record comes after the
+      // fields, see below
+      if (cgLayout && !isCollapsedBase(Base.Decl))
         continue;
       if(!Build(Val.getStructBase(Base.Index), Base.Decl, IsPrimaryBase,
             VTableClass, Offset + Base.Offset)) {
@@ -949,12 +964,11 @@ bool ConstStructBuilder::Build(const APValue &Val, const RecordDecl *RD,
     if (!EltInit)
       return false;
 
-    if (!CGM.getTarget().isByteAddressable() && Field->getFieldIndex() == 0 && Field->getType()->isStructureOrClassType() && !RD->isUnion()) {
+    if (cgLayout && cgLayout->getLLVMFieldNo(*Field) == 0xffffffff) {
       const RecordDecl* RD = Field->getType()->getAsRecordDecl();
       const CXXRecordDecl *CD = dyn_cast<CXXRecordDecl>(RD);
-      assert(Layout.getFieldOffset(FieldNo) == 0);
-      assert(Offset.getQuantity() == 0);
-      Build(FieldValue, RD, false, CD, Offset);
+      if (!Build(FieldValue, RD, false, CD, Offset))
+        return false;
     } else if (!Field->isBitField()) {
       // Handle non-bitfield members.
       if (!AppendField(*Field, Layout.getFieldOffset(FieldNo) + OffsetBits,
@@ -972,22 +986,21 @@ bool ConstStructBuilder::Build(const APValue &Val, const RecordDecl *RD,
     }
   }
 
-  if (!CGM.getTarget().isByteAddressable()) {
-    for (unsigned I = 1, N = Bases.size(); I < N; ++I) {
+  if (cgLayout) {
+    for (unsigned I = 0, N = Bases.size(); I < N; ++I) {
       BaseInfo &Base = Bases[I];
 
-      // Cheerp: a base without storage is not a member of the LLVM type
-      // (CGRecordLowering::accumulateBases) and has nothing to initialize.
-      // An empty base can share its offset with a field (std::optional has
-      // several), which its constant would overwrite.
-      if (Base.Decl->isEmpty() ||
-          CGM.getContext().getASTRecordLayout(Base.Decl).getNonVirtualSize().isZero())
+      // This also skips the bases without storage. An empty base can share
+      // its offset with a field (std::optional has several), which its
+      // constant would overwrite.
+      if (!cgLayout->hasNonVirtualBaseLLVMField(Base.Decl))
         continue;
 
       llvm::Constant* BaseConstant = ConstStructBuilder::BuildStruct(Emitter, Val.getStructBase(Base.Index), Base.Decl);
       if (!BaseConstant)
         return false;
-      AppendBytes(Base.Offset, BaseConstant);
+      if (!AppendBytes(Offset + Base.Offset, BaseConstant))
+        return false;
     }
   }
   return true;
