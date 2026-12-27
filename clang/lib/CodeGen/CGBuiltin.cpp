@@ -2062,6 +2062,68 @@ EmitCheckedMixedSignMultiply(CodeGenFunction &CGF, const clang::Expr *Op1,
   return RValue::get(Overflow);
 }
 
+/// CHEERP: Emit a checked add or sub in the widest of its types. The exact
+/// result is High * 2^Width + Result, we compute High from the signs of the
+/// operands and the carry and compare it to what the result type can hold.
+static RValue EmitCheerpCheckedWideAddSub(
+    CodeGenFunction &CGF, unsigned BuiltinID, const clang::Expr *Op1,
+    WidthAndSignedness Op1Info, const clang::Expr *Op2,
+    WidthAndSignedness Op2Info, const clang::Expr *ResultArg,
+    QualType ResultQTy, WidthAndSignedness ResultInfo) {
+  CGBuilderTy &Builder = CGF.Builder;
+  bool IsAdd = BuiltinID == Builtin::BI__builtin_add_overflow;
+  unsigned Width =
+      std::max(std::max(Op1Info.Width, Op2Info.Width), ResultInfo.Width);
+  llvm::Type *OpTy = llvm::IntegerType::get(CGF.getLLVMContext(), Width);
+  llvm::Value *Zero = llvm::Constant::getNullValue(OpTy);
+
+  llvm::Value *Left =
+      Builder.CreateIntCast(CGF.EmitScalarExpr(Op1), OpTy, Op1Info.Signed);
+  llvm::Value *Right =
+      Builder.CreateIntCast(CGF.EmitScalarExpr(Op2), OpTy, Op2Info.Signed);
+  Address ResultPtr = CGF.EmitPointerWithAlignment(ResultArg);
+
+  // The bits above Width of each operand: all ones if negative, zero otherwise
+  llvm::Value *LeftHigh =
+      Op1Info.Signed ? Builder.CreateAShr(Left, Width - 1) : Zero;
+  llvm::Value *RightHigh =
+      Op2Info.Signed ? Builder.CreateAShr(Right, Width - 1) : Zero;
+
+  llvm::Value *Result, *High;
+  if (IsAdd) {
+    Result = Builder.CreateAdd(Left, Right);
+    llvm::Value *Carry = Builder.CreateICmpULT(Result, Left);
+    High = Builder.CreateAdd(Builder.CreateAdd(LeftHigh, RightHigh),
+                             Builder.CreateZExt(Carry, OpTy));
+  } else {
+    Result = Builder.CreateSub(Left, Right);
+    llvm::Value *Borrow = Builder.CreateICmpULT(Left, Right);
+    High = Builder.CreateSub(Builder.CreateSub(LeftHigh, RightHigh),
+                             Builder.CreateZExt(Borrow, OpTy));
+  }
+
+  // The exact result fits in Width bits if High is the extension of Result
+  llvm::Value *ExpectedHigh =
+      ResultInfo.Signed ? Builder.CreateAShr(Result, Width - 1) : Zero;
+  llvm::Value *Overflow = Builder.CreateICmpNE(High, ExpectedHigh);
+
+  if (ResultInfo.Width < Width) {
+    llvm::Type *ResTy = CGF.CGM.getTypes().ConvertType(ResultQTy);
+    llvm::Value *ResultTrunc = Builder.CreateTrunc(Result, ResTy);
+    llvm::Value *ResultTruncExt =
+        Builder.CreateIntCast(ResultTrunc, OpTy, ResultInfo.Signed);
+    Overflow =
+        Builder.CreateOr(Overflow, Builder.CreateICmpNE(Result, ResultTruncExt));
+    Result = ResultTrunc;
+  }
+
+  bool isVolatile =
+      ResultArg->getType()->getPointeeType().isVolatileQualified();
+  Builder.CreateStore(CGF.EmitToMemory(Result, ResultQTy), ResultPtr,
+                      isVolatile);
+  return RValue::get(Overflow);
+}
+
 static bool
 TypeRequiresBuiltinLaunderImp(const ASTContext &Ctx, QualType Ty,
                               llvm::SmallPtrSetImpl<const Decl *> &Seen) {
@@ -4492,6 +4554,17 @@ RValue CodeGenFunction::EmitBuiltinExpr(const GlobalDecl GD, unsigned BuiltinID,
 
     WidthAndSignedness EncompassingInfo =
         EncompassingIntegerType({LeftInfo, RightInfo, ResultInfo});
+
+    // CHEERP: We have no integers wider than 64 bits, avoid the i65 that the
+    // generic irgen uses when an unsigned 64-bit type meets a signed one
+    if (getTarget().getTriple().isCheerp() &&
+        (BuiltinID == Builtin::BI__builtin_add_overflow ||
+         BuiltinID == Builtin::BI__builtin_sub_overflow) &&
+        EncompassingInfo.Width > 64 &&
+        std::max({LeftInfo.Width, RightInfo.Width, ResultInfo.Width}) <= 64)
+      return EmitCheerpCheckedWideAddSub(*this, BuiltinID, LeftArg, LeftInfo,
+                                         RightArg, RightInfo, ResultArg,
+                                         ResultQTy, ResultInfo);
 
     llvm::Type *EncompassingLLVMTy =
         llvm::IntegerType::get(CGM.getLLVMContext(), EncompassingInfo.Width);
