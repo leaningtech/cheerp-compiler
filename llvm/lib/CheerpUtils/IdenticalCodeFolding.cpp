@@ -576,6 +576,16 @@ bool IdenticalCodeFolding::equivalentInstruction(const llvm::Instruction* A, con
 				equivalentOperand(A->getOperand(0), B->getOperand(0)) &&
 				equivalentOperand(A->getOperand(1), B->getOperand(1)));
 		}
+		case Instruction::ShuffleVector:
+		{
+			const ShuffleVectorInst* a = cast<ShuffleVectorInst>(A);
+			const ShuffleVectorInst* b = cast<ShuffleVectorInst>(B);
+			// The mask is not an operand
+			return CacheAndReturn(equivalentType(a->getType(), b->getType()) &&
+				equivalentOperand(A->getOperand(0), B->getOperand(0)) &&
+				equivalentOperand(A->getOperand(1), B->getOperand(1)) &&
+				a->getShuffleMask() == b->getShuffleMask());
+		}
 		case Instruction::InsertValue:
 		{
 			const InsertValueInst* a = cast<InsertValueInst>(A);
