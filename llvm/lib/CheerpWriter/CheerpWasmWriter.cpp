@@ -4571,9 +4571,12 @@ void CheerpWasmWriter::compileBranchTable(WasmBuffer& code, const llvm::SwitchIn
 
 	uint32_t bitWidth = si->getCondition()->getType()->getIntegerBitWidth();
 
-	auto getCaseValue = [](const ConstantInt* c, uint32_t bitWidth) -> int64_t
+	// The values are signed for every bit width, as they are in CheerpLowerSwitch.
+	// That pass decides which switches are dense enough to become a table, and the
+	// table we build here must have the size it computed
+	auto getCaseValue = [](const ConstantInt* c) -> int64_t
 	{
-		return bitWidth == 32 ? c->getSExtValue() : c->getZExtValue();
+		return c->getSExtValue();
 	};
 
 	llvm::BasicBlock* defaultDest = si->getDefaultDest();
@@ -4583,7 +4586,7 @@ void CheerpWasmWriter::compileBranchTable(WasmBuffer& code, const llvm::SwitchIn
 	{
 		if (c.getCaseSuccessor() == defaultDest)
 			continue;
-		int64_t curr = getCaseValue(c.getCaseValue(), bitWidth);
+		int64_t curr = getCaseValue(c.getCaseValue());
 		max = std::max(max, curr);
 		min = std::min(min, curr);
 	}
@@ -4605,7 +4608,7 @@ void CheerpWasmWriter::compileBranchTable(WasmBuffer& code, const llvm::SwitchIn
 		{
 			// The value to match for case `i` has index `2*i`
 			auto cv = cast<ConstantInt>(si->getOperand(2*c.first));
-			table.at(getCaseValue(cv, bitWidth) - min) = c.second;
+			table.at(getCaseValue(cv) - min) = c.second;
 		}
 	}
 
@@ -4620,7 +4623,10 @@ void CheerpWasmWriter::compileBranchTable(WasmBuffer& code, const llvm::SwitchIn
 		encodeInst(WasmS32Opcode::I32_CONST, min, code);
 		encodeInst(WasmOpcode::I32_SUB, code);
 	}
-	if (bitWidth != 32 && needsUnsignedTruncation(si->getCondition(), /*asmjs*/true))
+	// The subtraction is an operation on a small integer, so its result needs the
+	// mask like the condition does. We skip it for a positive minimum: the result
+	// is only wrong below the minimum, and there it is beyond the table anyway
+	if (bitWidth != 32 && (min < 0 || needsUnsignedTruncation(si->getCondition(), /*asmjs*/true)))
 	{
 		assert(bitWidth < 32);
 		encodeInst(WasmS32Opcode::I32_CONST, getMaskForBitWidth(bitWidth), code);
