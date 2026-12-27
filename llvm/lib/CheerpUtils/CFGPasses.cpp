@@ -175,7 +175,7 @@ bool LowerAndOrBranches::runOnFunction(Function& F)
 		for (Instruction& I : BB)
 		{
 			//Consider only integer aritmethics
-			if (I.getOpcode() == Instruction::And && isa<ICmpInst>(I.getOperand(0)) && isa<ICmpInst>(I.getOperand(1)))
+			if (I.getOpcode() == Instruction::And && I.getType() == boolean && isa<ICmpInst>(I.getOperand(0)) && isa<ICmpInst>(I.getOperand(1)))
 			{
 				ICmpInst* A = cast<ICmpInst>(I.getOperand(0));
 				ICmpInst* B = cast<ICmpInst>(I.getOperand(1));
@@ -284,7 +284,8 @@ bool LowerAndOrBranches::runOnFunction(Function& F)
 					toBeErased.push_back(&I);
 					Changed = true;
 				}
-				else if(isa<BinaryOperator>(SI.getCondition()))
+				// A vector condition selects each element and cannot become a branch
+				else if(SI.getCondition()->getType() == boolean && isa<BinaryOperator>(SI.getCondition()))
 				{
 					// Select that force the materialization of and/or are better handled by forging control flow
 					badSelects.push_back(&SI);
