@@ -1423,7 +1423,7 @@ public:
     llvm::ArrayType *Desired =
         cast<llvm::ArrayType>(CGM.getTypes().ConvertType(ILE->getType()));
     return EmitArrayConstant(CGM, Desired, CommonElementType, NumElements, Elts,
-                             fillC, /*AsmJS*/ false);
+                             fillC, isAsmJSContext(CGM, Emitter.CGF, ILE));
   }
 
   llvm::Constant *EmitRecordInitialization(InitListExpr *ILE, QualType T) {
@@ -2578,7 +2578,7 @@ llvm::Constant *ConstantEmitter::tryEmitPrivate(const APValue &Value,
     llvm::ArrayType *Desired =
         cast<llvm::ArrayType>(CGM.getTypes().ConvertType(DestType));
     return EmitArrayConstant(CGM, Desired, CommonElementType, NumElements, Elts,
-                             Filler, /*AsmJS*/ false);
+                             Filler, isAsmJSContext(CGM, CGF, nullptr));
   }
   case APValue::MemberPointer:
     return CGM.getCXXABI().EmitMemberPointer(Value, DestType);
