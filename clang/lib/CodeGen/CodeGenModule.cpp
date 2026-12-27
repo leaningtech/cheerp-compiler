@@ -69,6 +69,7 @@
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/ConvertUTF.h"
 #include "llvm/Support/ErrorHandling.h"
+#include "llvm/Support/SaveAndRestore.h"
 #include "llvm/Support/TimeProfiler.h"
 #include "llvm/Support/X86TargetParser.h"
 #include "llvm/Support/xxhash.h"
@@ -3206,6 +3207,13 @@ ConstantAddress CodeGenModule::GetAddrOfUnnamedGlobalConstantDecl(
   if (*Entry)
     return ConstantAddress(*Entry, (*Entry)->getValueType(), Alignment);
 
+  // CHEERP: The constant has no declaration that could carry the attribute, so
+  // its class is the context while we emit it, and we place it in linear memory
+  // when the class is there
+  const RecordDecl *RD = GCD->getType()->getAsRecordDecl();
+  llvm::SaveAndRestore<GlobalDecl> Context(
+      initializedGlobalDecl, RD ? GlobalDecl(RD) : initializedGlobalDecl);
+
   ConstantEmitter Emitter(*this);
   llvm::Constant *Init;
 
@@ -3221,6 +3229,8 @@ ConstantAddress CodeGenModule::GetAddrOfUnnamedGlobalConstantDecl(
                                       ".constant");
   GV->setUnnamedAddr(llvm::GlobalValue::UnnamedAddr::Global);
   GV->setAlignment(Alignment.getAsAlign());
+  if (RD && RD->hasAttr<AsmJSAttr>())
+    GV->setSection("asmjs");
 
   Emitter.finalize(GV);
 
@@ -3236,6 +3246,13 @@ ConstantAddress CodeGenModule::GetAddrOfTemplateParamObject(
   if (llvm::GlobalVariable *GV = getModule().getNamedGlobal(Name))
     return ConstantAddress(GV, GV->getValueType(), Alignment);
 
+  // CHEERP: The object is shared by all the functions that use it, so its class
+  // is the context while we emit it, not the current function, and we place it
+  // in linear memory when the class is there
+  const RecordDecl *RD = TPO->getType()->getAsRecordDecl();
+  llvm::SaveAndRestore<GlobalDecl> Context(
+      initializedGlobalDecl, RD ? GlobalDecl(RD) : initializedGlobalDecl);
+
   ConstantEmitter Emitter(*this);
   llvm::Constant *Init = Emitter.emitForInitializer(
         TPO->getValue(), TPO->getType().getAddressSpace(), TPO->getType());
@@ -3250,6 +3267,8 @@ ConstantAddress CodeGenModule::GetAddrOfTemplateParamObject(
       /*isConstant=*/true, llvm::GlobalValue::LinkOnceODRLinkage, Init, Name);
   if (supportsCOMDAT())
     GV->setComdat(TheModule.getOrInsertComdat(GV->getName()));
+  if (RD && RD->hasAttr<AsmJSAttr>())
+    GV->setSection("asmjs");
   Emitter.finalize(GV);
 
   return ConstantAddress(GV, GV->getValueType(), Alignment);
