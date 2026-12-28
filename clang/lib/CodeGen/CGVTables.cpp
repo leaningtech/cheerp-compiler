@@ -410,6 +410,16 @@ void CodeGenFunction::EmitCallAndReturnForThunk(llvm::FunctionCallee Callee,
   else if (llvm::CallInst* Call = dyn_cast<llvm::CallInst>(CallOrInvoke))
     Call->setTailCallKind(llvm::CallInst::TCK_Tail);
 
+  // CHEERP: The thunk has the signature of the overridden method. With a
+  // covariant return type the callee returns a pointer to a derived class, and
+  // there is no return adjustment when the base is at offset zero. The pointer
+  // is the same then, but it still needs the type which the thunk returns.
+  if (!getTarget().isByteAddressable() &&
+      ResultType->hasPointerRepresentation() &&
+      RV.getScalarVal()->getType() != ReturnValue.getElementType())
+    RV = RValue::get(Builder.CreateBitCast(RV.getScalarVal(),
+                                           ReturnValue.getElementType()));
+
   // Emit return.
   if (!ResultType->isVoidType() && Slot.isNull())
     CGM.getCXXABI().EmitReturnFromThunk(*this, RV, ResultType);
