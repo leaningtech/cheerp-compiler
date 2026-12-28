@@ -331,6 +331,10 @@ bool IdenticalCodeFolding::equivalentInstruction(const llvm::Instruction* A, con
 		case Instruction::Trunc:
 		case Instruction::FPToSI:
 		case Instruction::FPToUI:
+		case Instruction::SIToFP:
+		case Instruction::UIToFP:
+		case Instruction::SExt:
+		case Instruction::ZExt:
 		case Instruction::FPTrunc:
 		case Instruction::FPExt:
 		case Instruction::FNeg:
@@ -531,16 +535,6 @@ bool IdenticalCodeFolding::equivalentInstruction(const llvm::Instruction* A, con
 			return CacheAndReturn(equivalentOperand(siA->getTrueValue(), siB->getTrueValue()) &&
 				equivalentOperand(siA->getFalseValue(), siB->getFalseValue()) &&
 				equivalentOperand(siA->getCondition(), siB->getCondition()));
-		}
-		case Instruction::SIToFP:
-		case Instruction::UIToFP:
-		case Instruction::SExt:
-		case Instruction::ZExt:
-		{
-			uint32_t bitsA = A->getOperand(0)->getType()->getIntegerBitWidth();
-			uint32_t bitsB = B->getOperand(0)->getType()->getIntegerBitWidth();
-			return CacheAndReturn(bitsA == bitsB &&
-				equivalentOperand(A->getOperand(0), B->getOperand(0)));
 		}
 		case Instruction::PHI:
 		{
