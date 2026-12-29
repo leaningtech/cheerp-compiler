@@ -3755,8 +3755,9 @@ Sema::ActOnCXXDelete(SourceLocation StartLoc, bool UseGlobal,
                                diag::warn_delete_incomplete, Ex.get())) {
         if (const RecordType *RT = PointeeElem->getAs<RecordType>()) {
           PointeeRD = cast<CXXRecordDecl>(RT->getDecl());
-          DeclContext* Owner = PointeeRD->getDeclContext();
-          if(!Context.getTargetInfo().isByteAddressable() && isa<NamespaceDecl>(Owner) && cast<NamespaceDecl>(Owner)->getDeclName().getAsString() == "client") {
+          // Only the top level namespace is the one of JavaScript types, a
+          // nested namespace can be called `client` as well
+          if(!Context.getTargetInfo().isByteAddressable() && PointeeRD->getDeclContext()->isClientNamespace()) {
             return ExprError(Diag(StartLoc, diag::err_cheerp_delete_client) << Ex.get()->getSourceRange());
           }
         }
