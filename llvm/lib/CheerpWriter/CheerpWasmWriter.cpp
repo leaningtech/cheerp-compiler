@@ -3577,8 +3577,15 @@ bool CheerpWasmWriter::compileInlineInstruction(WasmBuffer& code, const Instruct
 			compileOperand(code, I.getOperand(0));
 			if (I.getOperand(0)->getType()->isIntegerTy(64))
 				encodeInst(WasmOpcode::I32_WRAP_I64, code);
-			// A vector keeps the same lanes, and the part of the lane above the
-			// element is not defined: there is nothing to do
+			else if (const FixedVectorType* srcVecType = dyn_cast<FixedVectorType>(I.getOperand(0)->getType()))
+			{
+				// The source and the destination use the same lanes, and the part of the
+				// lane above the element is not defined: there is nothing to do.
+				// A vector of booleans has all the bits of the element set for true, like
+				// the result of a comparison, so we extend the low bit to the element.
+				if (I.getType()->getScalarSizeInBits() == 1)
+					encodeVectorSignExtension(code, srcVecType->getScalarSizeInBits(), 1);
+			}
 			break;
 		}
 		case Instruction::Ret:
