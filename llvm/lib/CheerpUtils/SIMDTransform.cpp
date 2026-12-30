@@ -205,6 +205,11 @@ bool SIMDTransformPass::lowerIntrinsic(Instruction& I)
 				return false;
 			return lowerBinaryIntrinsic(ii);
 		}
+		case Intrinsic::sadd_sat:
+		case Intrinsic::ssub_sat:
+			if (!ii.getType()->isVectorTy())
+				return false;
+			return lowerSaturatingIntrinsic(ii);
 		case Intrinsic::pow:
 		case Intrinsic::copysign:
 		case Intrinsic::minnum:
@@ -360,6 +365,34 @@ bool SIMDTransformPass::lowerVectorToScalarBitcast(Instruction& I)
 	if (destType != intType)
 		newValue = Builder.CreateBitCast(newValue, destType);
 	// Replace the uses of the bitcast with the newly created value.
+	I.replaceAllUsesWith(newValue);
+	deleteList.push_back(&I);
+	return false;
+}
+
+bool SIMDTransformPass::lowerSaturatingIntrinsic(IntrinsicInst& I)
+{
+	// The unsigned ones are expanded later with a comparison and a select, which is fine
+	// for vectors too. We expand the signed ones here, with operations on the whole vector.
+	// NOTE: Wasm SIMD has saturating opcodes for 8-bit and 16-bit lanes, the writer does not use them
+	const bool isAdd = I.getIntrinsicID() == Intrinsic::sadd_sat;
+	const unsigned width = I.getType()->getScalarSizeInBits();
+	IRBuilder<> Builder(&I);
+	Value* a = I.getOperand(0);
+	Value* b = I.getOperand(1);
+	Value* zero = Constant::getNullValue(I.getType());
+	Value* signedMin = ConstantInt::get(I.getType(), APInt::getSignedMinValue(width));
+	Value* signedMax = ConstantInt::get(I.getType(), APInt::getSignedMaxValue(width));
+	Value* res = isAdd ? Builder.CreateAdd(a, b) : Builder.CreateSub(a, b);
+	// An addition overflows if both operands have the sign that the result does not have.
+	// A subtraction overflows if the operands have different signs, and the result
+	// does not have the sign of the first.
+	Value* overflow = isAdd ?
+		Builder.CreateAnd(Builder.CreateXor(a, res), Builder.CreateXor(b, res)) :
+		Builder.CreateAnd(Builder.CreateXor(a, b), Builder.CreateXor(a, res));
+	overflow = Builder.CreateICmpSLT(overflow, zero);
+	Value* saturated = Builder.CreateSelect(Builder.CreateICmpSLT(a, zero), signedMin, signedMax);
+	Value* newValue = Builder.CreateSelect(overflow, saturated, res);
 	I.replaceAllUsesWith(newValue);
 	deleteList.push_back(&I);
 	return false;
