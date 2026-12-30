@@ -904,6 +904,26 @@ void CheerpWasmWriter::encodeVectorBitCast(WasmBuffer& code, const llvm::FixedVe
 	encodeLoadingShuffle(code, destType);
 }
 
+void CheerpWasmWriter::encodeVectorIntToFP(WasmBuffer& code, const llvm::CastInst& ci, bool isSigned)
+{
+	const FixedVectorType* srcType = cast<FixedVectorType>(ci.getSrcTy());
+	const FixedVectorType* destType = cast<FixedVectorType>(ci.getDestTy());
+	assert(srcType->getElementType()->isIntegerTy(32));
+	if (destType->getElementType()->isFloatTy())
+	{
+		encodeInst(isSigned ? WasmSIMDOpcode::F32x4_CONVERT_I32x4_S : WasmSIMDOpcode::F32x4_CONVERT_I32x4_U, code);
+	}
+	else if (destType->getElementType()->isDoubleTy())
+	{
+		encodeInst(isSigned ? WasmSIMDOpcode::F64x2_CONVERT_LOW_I32x4_S : WasmSIMDOpcode::F64x2_CONVERT_LOW_I32x4_U, code);
+	}
+	else
+	{
+		llvm::errs() << ci << "\n";
+		llvm::report_fatal_error("Instruction not supported");
+	}
+}
+
 void CheerpWasmWriter::encodeLoadingShuffle(WasmBuffer& code, const llvm::FixedVectorType* vecType)
 {
 	// This function will encode a shuffle instruction that is used to support vectors
@@ -3831,18 +3851,7 @@ bool CheerpWasmWriter::compileInlineInstruction(WasmBuffer& code, const Instruct
 			compileOperand(code, I.getOperand(0));
 			if (I.getOperand(0)->getType()->isVectorTy())
 			{
-				const FixedVectorType* opType = cast<FixedVectorType>(I.getOperand(0)->getType());
-				const FixedVectorType* resultType = cast<FixedVectorType>(I.getType());
-				assert(opType->getElementType()->isIntegerTy(32));
-				if (resultType->getElementType()->isFloatTy())
-					encodeInst(WasmSIMDOpcode::F32x4_CONVERT_I32x4_S, code);
-				else if (resultType->getElementType()->isDoubleTy())
-					encodeInst(WasmSIMDOpcode::F64x2_CONVERT_LOW_I32x4_S, code);
-				else
-				{
-					llvm::errs() << I << "\n";
-					llvm::report_fatal_error("Instruction not supported");
-				}
+				encodeVectorIntToFP(code, cast<CastInst>(I), true);
 				break;
 			}
 			uint32_t bitWidth = I.getOperand(0)->getType()->getIntegerBitWidth();
@@ -3874,18 +3883,7 @@ bool CheerpWasmWriter::compileInlineInstruction(WasmBuffer& code, const Instruct
 			compileOperand(code, I.getOperand(0));
 			if (I.getOperand(0)->getType()->isVectorTy())
 			{
-				const FixedVectorType* opType = cast<FixedVectorType>(I.getOperand(0)->getType());
-				const FixedVectorType* resultType = cast<FixedVectorType>(I.getType());
-				assert(opType->getElementType()->isIntegerTy(32));
-				if (resultType->getElementType()->isFloatTy())
-					encodeInst(WasmSIMDOpcode::F32x4_CONVERT_I32x4_U, code);
-				else if (resultType->getElementType()->isDoubleTy())
-					encodeInst(WasmSIMDOpcode::F64x2_CONVERT_LOW_I32x4_U, code);
-				else
-				{
-					llvm::errs() << I << "\n";
-					llvm::report_fatal_error("Instruction not supported");
-				}
+				encodeVectorIntToFP(code, cast<CastInst>(I), false);
 				break;
 			}
 			uint32_t bitWidth = I.getOperand(0)->getType()->getIntegerBitWidth();

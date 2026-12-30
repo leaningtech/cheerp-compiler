@@ -555,6 +555,7 @@ public:
 	void encodeVectorSignExtension(WasmBuffer& code, unsigned laneWidth, unsigned elementWidth);
 	void encodeVectorBooleanExtension(WasmBuffer& code, const llvm::Value* boolVector, unsigned neededWidth);
 	void encodeVectorBitCast(WasmBuffer& code, const llvm::FixedVectorType* srcType, const llvm::FixedVectorType* destType);
+	void encodeVectorIntToFP(WasmBuffer& code, const llvm::CastInst& ci, bool isSigned);
 	void encodeLoadingShuffle(WasmBuffer& code, const llvm::FixedVectorType* vecType);
 	void encodeStoringShuffle(WasmBuffer& code, const llvm::FixedVectorType* vecType);
 	void encodeBranchHint(const llvm::BranchInst* BI, const bool IfNot, WasmBuffer& code);
