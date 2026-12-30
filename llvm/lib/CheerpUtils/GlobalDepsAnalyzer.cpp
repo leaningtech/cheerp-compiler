@@ -249,6 +249,18 @@ bool GlobalDepsAnalyzer::runOnModule( llvm::Module & module )
 						continue;
 					}
 
+					if (II == Intrinsic::returnaddress)
+					{
+						// Neither JavaScript nor Wasm code can read its return address.
+						// We give null, which is what LLVM itself does on the targets
+						// that do not support the requested frame.
+						--instructionIterator;
+						advance = false;
+						ci->replaceAllUsesWith(ConstantPointerNull::get(cast<PointerType>(ci->getType())));
+						ci->eraseFromParent();
+						continue;
+					}
+
 					if((II == Intrinsic::cheerp_allocate         ||
 						II == Intrinsic::cheerp_allocate_array   ||
 						II == Intrinsic::cheerp_reallocate       ||
