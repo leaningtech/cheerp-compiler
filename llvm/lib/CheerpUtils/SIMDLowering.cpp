@@ -9,6 +9,7 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include "llvm/Support/MathExtras.h"
 #include "llvm/Cheerp/SIMDLowering.h"
 #include "llvm/Cheerp/GlobalDepsAnalyzer.h"
 #include "llvm/Cheerp/LinearMemoryHelper.h"
@@ -61,12 +62,18 @@ struct SIMDLoweringVisitor: public InstVisitor<SIMDLoweringVisitor, VectorParts>
 		if (!type->isVectorTy())
 			return false;
 		const FixedVectorType* vecType = cast<FixedVectorType>(type);
-		const unsigned vectorBitwidth = cheerp::getVectorBitwidth(vecType);
-		if (vectorBitwidth <= 128 && !lowerAll)
+		if (lowerAll)
+			return true;
+		// A vector of booleans is the result of a comparison, it follows its operands
+		if (vecType->getScalarSizeInBits() == 1)
 			return false;
-		if (vecType->getScalarSizeInBits() == 1 && !lowerAll)
-			return false;
-		return true;
+		// The writer keeps each element in a lane of 128 / N bits. This only works
+		// for 2, 4, 8 or 16 elements which fit in their lane, any other vector
+		// is split into its elements.
+		const unsigned num = vecType->getNumElements();
+		if (num < 2 || num > 16 || !isPowerOf2_32(num))
+			return true;
+		return cheerp::getVectorBitwidth(vecType) > 128;
 	}
 
 	VectorParts visitPHINode(PHINode& I)
@@ -268,9 +275,8 @@ struct SIMDLoweringVisitor: public InstVisitor<SIMDLoweringVisitor, VectorParts>
 		// we don't have to do anything.
 		// If however, the destination vector is larger than 128 bits, we need to lower.
 		FixedVectorType* destVecType = cast<FixedVectorType>(I.getDestTy());
-		const unsigned destWidth = cheerp::getVectorBitwidth(destVecType);
 		IRBuilder<> Builder(&I);
-		if (destWidth <= 128)
+		if (!shouldLower(destVecType))
 			return VectorParts();
 
 		const unsigned amount = destVecType->getNumElements();
@@ -295,8 +301,7 @@ struct SIMDLoweringVisitor: public InstVisitor<SIMDLoweringVisitor, VectorParts>
 		// Otherwise, if the source vector is larger than 128 bits, we construct a new vector
 		// from the previously lowered elements.
 		FixedVectorType* srcVecType = cast<FixedVectorType>(I.getSrcTy());
-		const unsigned srcWidth = cheerp::getVectorBitwidth(srcVecType);
-		if (srcWidth <= 128)
+		if (!shouldLower(srcVecType))
 			return VectorParts();
 
 		FixedVectorType* destVecType = cast<FixedVectorType>(I.getDestTy());
@@ -326,18 +331,17 @@ struct SIMDLoweringVisitor: public InstVisitor<SIMDLoweringVisitor, VectorParts>
 		if (!I.getType()->isVectorTy())
 			return VectorParts();
 		const FixedVectorType* destVecType = cast<FixedVectorType>(I.getDestTy());
-		const unsigned destWidth = cheerp::getVectorBitwidth(destVecType);
 		const FixedVectorType* srcVecType = cast<FixedVectorType>(I.getSrcTy());
-		const unsigned srcWidth = cheerp::getVectorBitwidth(srcVecType);
 
 		if (!lowerAll)
 		{
-			if (srcWidth <= 128 && destWidth > srcWidth)
+			// NOTE: A vector of booleans is never split, see shouldLower
+			const bool srcLowered = shouldLower(srcVecType);
+			const bool destLowered = shouldLower(destVecType);
+			if (!srcLowered)
 				return visitExtensionCast(I);
-			else if (destWidth <= 128 && destWidth < srcWidth)
+			else if (!destLowered)
 				return visitTruncationCast(I);
-			else if (destWidth == srcWidth && destWidth <= 128)
-				return VectorParts();
 		}
 
 		// This code lowers a cast in general, either because there is no SIMD support
@@ -441,8 +445,8 @@ struct SIMDLoweringVisitor: public InstVisitor<SIMDLoweringVisitor, VectorParts>
 		const FixedVectorType* resultVecType = cast<FixedVectorType>(I.getType());
 		Type* elementType = resultVecType->getElementType();
 		const FixedVectorType* opVecType = cast<FixedVectorType>(I.getOperand(0)->getType());
-		const unsigned resultWidth = cheerp::getVectorBitwidth(resultVecType);
-		const unsigned opWidth = cheerp::getVectorBitwidth(opVecType);
+		const bool resultLowered = shouldLower(resultVecType);
+		const bool opLowered = shouldLower(opVecType);
 		auto shuffleMask = I.getShuffleMask();
 
 		auto shuffleElements = [&shuffleMask, &elementType](VectorParts& v1, VectorParts& v2) -> VectorParts
@@ -467,14 +471,14 @@ struct SIMDLoweringVisitor: public InstVisitor<SIMDLoweringVisitor, VectorParts>
 		};
 
 		// Since a ShuffleVector instruction can change the size of a vector, we have 3 possible cases.
-		// 1. The result vector is 128 bits wide, the operand vectors are not, and we are in SIMD mode.
+		// 1. The result vector is kept as a vector, the operand vectors are split.
 		//    We create a vector from the lowered elements.
-		// 2. The result vector is not 128 bits, the operand vectors are, and we are in SIMD mode.
+		// 2. The result vector is split, the operand vectors are not.
 		//    We extract the elements from the previous instruction and pass them on.
-		// 3. Both result and operand vectors are not 128 bits wide, or we are not in SIMD mode.
+		// 3. Both result and operand vectors are split.
 		//    We just shuffle the elements around and pass them on.
 		VectorParts result;
-		if (!lowerAll && resultWidth == 128 && opWidth != 128)
+		if (!resultLowered && opLowered)
 		{
 			// We have previously lowered instructions, that we need to put into a result vector.
 			VectorParts v1 = visitValue(I.getOperand(0));
@@ -490,7 +494,7 @@ struct SIMDLoweringVisitor: public InstVisitor<SIMDLoweringVisitor, VectorParts>
 			I.replaceAllUsesWith(newVector);
 			result = VectorParts();
 		}
-		else if (!lowerAll && resultWidth != 128 && opWidth == 128)
+		else if (resultLowered && !opLowered)
 		{
 			// We have two vectors whose elements need to be extracted and passed on after shuffling.
 			VectorParts v1;
@@ -622,8 +626,7 @@ struct SIMDLoweringVisitor: public InstVisitor<SIMDLoweringVisitor, VectorParts>
 		const FixedVectorType* vecType = cast<FixedVectorType>(I.getType());
 		const unsigned num = vecType->getNumElements();
 		const FixedVectorType* vecOp = cast<FixedVectorType>(I.getOperand(0)->getType());
-		const unsigned vectorBitwidth = cheerp::getVectorBitwidth(vecOp);
-		if (!lowerAll && vectorBitwidth <= 128)
+		if (!shouldLower(vecOp))
 			return VectorParts();
 
 		IRBuilder<> Builder(&I);
