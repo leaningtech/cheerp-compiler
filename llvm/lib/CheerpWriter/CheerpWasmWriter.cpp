@@ -942,6 +942,21 @@ void CheerpWasmWriter::encodeVectorBooleanExtension(WasmBuffer& code, const llvm
 	encodeVectorSignExtension(code, neededWidth, 8);
 }
 
+void CheerpWasmWriter::encodeVectorBitCast(WasmBuffer& code, const llvm::FixedVectorType* srcType, const llvm::FixedVectorType* destType)
+{
+	// With the same number of elements the lanes are the same. With 128 bits
+	// every lane is full, and the cast is free as well.
+	if (srcType->getNumElements() == destType->getNumElements())
+		return;
+	if (getVectorBitwidth(srcType) == 128)
+		return;
+	// Otherwise the elements sit in lanes of a different size: we pack the bits
+	// of the source in the low part of the vector, as for a store, then spread
+	// them over the lanes of the destination, as for a load.
+	encodeStoringShuffle(code, srcType);
+	encodeLoadingShuffle(code, destType);
+}
+
 void CheerpWasmWriter::encodeLoadingShuffle(WasmBuffer& code, const llvm::FixedVectorType* vecType)
 {
 	// This function will encode a shuffle instruction that is used to support vectors
@@ -2418,15 +2433,10 @@ bool CheerpWasmWriter::compileInlineInstruction(WasmBuffer& code, const Instruct
 				const FixedVectorType* destVecTy = cast<FixedVectorType>(bci.getDestTy());
 				if (bci.getSrcTy()->isVectorTy())
 				{
-					// If we're casting from a vector to a vector, if the number of
-					// elements are the same, we don't need to do anything.
 					const FixedVectorType* srcVecTy = cast<FixedVectorType>(bci.getSrcTy());
-					if (srcVecTy->getNumElements() == destVecTy->getNumElements())
-					{
-						compileOperand(code, I.getOperand(0));
-						break;
-					}
-					assert(false && "Bitcasting between different vector formats not supported yet");
+					compileOperand(code, I.getOperand(0));
+					encodeVectorBitCast(code, srcVecTy, destVecTy);
+					break;
 				}
 
 				// If this is a bitcast from a non-pointer value to a vector, we have to encode it
