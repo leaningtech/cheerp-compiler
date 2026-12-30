@@ -340,6 +340,15 @@ bool InlineableCache::isInlineableImpl(const Instruction& I)
 		}
 		return true;
 	};
+	// The template of an inline asm statement is arbitrary code which we print as it is.
+	// It decides where each operand is printed, and how many times. We never inline
+	// the operands, so that each of them is evaluated once, before the statement, and is printed as a plain name
+	for(const User* U: I.users())
+	{
+		const CallInst* userCall = dyn_cast<CallInst>(U);
+		if(userCall && userCall->isInlineAsm())
+			return false;
+	}
 	if(I.getOpcode()==Instruction::GetElementPtr)
 	{
 		POINTER_KIND IPointerKind = PA.getPointerKind(&I);
