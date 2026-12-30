@@ -174,6 +174,11 @@ LLVM_BUILTINS_TO_LOWER_LIST(TO_BE_LOWERED_INTO)
 
 inline llvm::Function* functionToLowerInto(const llvm::Function& F, llvm::Module& module)
 {
+	// The C library only has the scalar functions. An intrinsic on vectors stays
+	// as it is: SIMDTransform expands the ones that the Wasm writer cannot render.
+	if (F.getReturnType()->isVectorTy())
+		return nullptr;
+
 	// The argument selects the variant, since lround and the like return an integer
 	const bool floatType = F.arg_size() > 0 && F.getFunctionType()->getParamType(0)->isFloatTy();
 	const uint32_t builtinId = F.getIntrinsicID();
