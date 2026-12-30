@@ -2543,21 +2543,25 @@ bool CheerpWasmWriter::compileInlineInstruction(WasmBuffer& code, const Instruct
 				const InlineAsm* ia = cast<InlineAsm>(calledValue);
 				if (!ia->getAsmString().empty())
 					llvm::report_fatal_error("Cheerp: Only empty inline asm statements are supported in wasm output");
-				// Empty inline asm statements are only used as compiler barriers, keep
-				// their arguments alive and render the statement itself as a nop.
-				for (auto op = ci.op_begin(); op != ci.op_begin() + fTy->getNumParams(); ++op)
+				// Empty inline asm statements are only used as compiler barriers. Their
+				// operands are never inlined, so they are computed before the statement
+				// and there is nothing to render for the statement itself.
+				if (ci.getType()->isVoidTy())
+					return true;
+				// An output which is tied to an input ("+r" in the source) gives back
+				// the value of that input, since an empty statement does not change it.
+				// With a single output the arguments are the inputs, in the order of the
+				// constraints. With more than one the result is a struct, and no barrier
+				// we have seen is written that way.
+				const InlineAsm::ConstraintInfoVector constraints = ia->ParseConstraints();
+				if (!ci.getType()->isStructTy() && constraints[0].hasMatchingInput())
+					compileOperand(code, ci.getOperand(constraints[0].MatchingInput - 1));
+				else
 				{
-					compileOperand(code, op->get());
-					if (!op->get()->getType()->isVoidTy())
-						encodeInst(WasmOpcode::DROP, code);
-				}
-				if (!ci.getType()->isVoidTy())
-				{
-					// The result of an empty asm statement is undefined, leave a placeholder
+					// The result is undefined with no tied input, leave a placeholder
 					compileTypedZero(code, ci.getType());
-					return false;
 				}
-				return true;
+				return false;
 			}
 
 			// NOTE: If 'useTailCall' the code _must_ use return_call or insert a return
