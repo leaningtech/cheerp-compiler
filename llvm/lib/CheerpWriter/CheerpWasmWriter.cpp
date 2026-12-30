@@ -1949,9 +1949,25 @@ void CheerpWasmWriter::compileICmp(const Value* op0, const Value* op1, const Cmp
 	}
 	else if (op0->getType()->isVectorTy())
 	{
+		// Wasm SIMD has no unsigned comparison of 64-bit lanes. Flipping the sign bit of
+		// both operands moves the unsigned range onto the signed one and keeps the order,
+		// so we can use the signed comparison.
+		const bool flipSignBit = CmpInst::isUnsigned(p) && op0->getType()->getScalarSizeInBits() == 64;
+		auto encodeSignBitFlip = [&]()
+		{
+			code << static_cast<char>(WasmOpcode::SIMD);
+			encodeULEB128(static_cast<uint64_t>(WasmSIMDOpcode::V128_CONST), code);
+			for (int i = 0; i < 16; i++)
+				code << static_cast<char>(i % 8 == 7 ? 0x80 : 0);
+			encodeInst(WasmSIMDOpcode::V128_XOR, code);
+		};
 		compileOperand(code, op0);
+		if (flipSignBit)
+			encodeSignBitFlip();
 		compileOperand(code, op1);
-		encodePredicate(op0->getType(), p, code);
+		if (flipSignBit)
+			encodeSignBitFlip();
+		encodePredicate(op0->getType(), flipSignBit ? ICmpInst::getSignedPredicate(p) : p, code);
 		return ;
 	}
 	else if(CmpInst::isSigned(p))
@@ -4651,10 +4667,7 @@ void CheerpWasmWriter::compileCondition(WasmBuffer& code, const llvm::Value* con
 	if (cond->getType()->isVectorTy() && isa<ICmpInst>(cond))
 	{
 		const ICmpInst* ci = cast<ICmpInst>(cond);
-		compileOperand(code, ci->getOperand(0));
-		compileOperand(code, ci->getOperand(1));
-		CmpInst::Predicate p = ci->getPredicate();
-		encodePredicate(ci->getOperand(0)->getType(), p, code);
+		compileICmp(*ci, ci->getPredicate(), code);
 	}
 	else if(canInvertCond && isa<ICmpInst>(cond))
 	{
