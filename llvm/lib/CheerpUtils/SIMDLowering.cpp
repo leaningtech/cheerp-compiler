@@ -360,7 +360,10 @@ struct SIMDLoweringVisitor: public InstVisitor<SIMDLoweringVisitor, VectorParts>
 
 	VectorParts visitAllocaInst(AllocaInst& I)
 	{
-		if (!shouldLower(I.getAllocatedType()))
+		// With SIMD the alloca of a wide vector stays as it is. Its address can be used
+		// by more than loads and stores (casts, calls), and all the users must see the
+		// same memory. Loads and stores access the elements at their offsets.
+		if (!lowerAll || !shouldLower(I.getAllocatedType()))
 			return VectorParts();
 
 		const FixedVectorType* vecType = cast<FixedVectorType>(I.getAllocatedType());
