@@ -4036,19 +4036,32 @@ bool CheerpWasmWriter::compileInlineInstruction(WasmBuffer& code, const Instruct
 			compileOperand(code, svi.getOperand(0));
 			compileOperand(code, svi.getOperand(1));
 			encodeInst(WasmSIMDOpcode::I8x16_SHUFFLE, code);
-			const FixedVectorType* vecType = cast<FixedVectorType>(svi.getOperand(0)->getType());
-			int numElements = vecType->getNumElements();
-			int scaleFactor = 16 / numElements;
-			for (int i = 0; i < numElements; i++)
+			// A vector with fewer than 128 bits keeps each element in the low bits of a
+			// lane of 128 / N bits. The result can have a different number of elements
+			// than the operands, and then lanes of a different size: each element moves
+			// from its lane in the operands to its lane in the result.
+			const FixedVectorType* opType = cast<FixedVectorType>(svi.getOperand(0)->getType());
+			const FixedVectorType* resType = cast<FixedVectorType>(svi.getType());
+			const unsigned opLaneBytes = 16 / opType->getNumElements();
+			const unsigned resLaneBytes = 16 / resType->getNumElements();
+			const bool isBoolean = resType->getScalarSizeInBits() == 1;
+			for (unsigned i = 0; i < 16; i++)
 			{
-				for (int j = 0; j < scaleFactor; j++)
+				const unsigned byte = i % resLaneBytes;
+				const int maskValue = svi.getMaskValue(i / resLaneBytes);
+				// The lanes of the second operand follow the ones of the first.
+				// An undefined element and the part of a lane above the element can be anything.
+				unsigned result = 0;
+				if (maskValue != llvm::UndefMaskElem)
 				{
-					int result = svi.getMaskValue(i) * scaleFactor + j;
-					if (svi.getMaskValue(i) == llvm::UndefMaskElem)
-						result = 0;
-					assert(result < 32 && result >= 0);
-					code << static_cast<char>(result);
+					// A comparison always sets the low byte, the rest depends on the compared type
+					if (isBoolean)
+						result = maskValue * opLaneBytes;
+					else if (byte < opLaneBytes)
+						result = maskValue * opLaneBytes + byte;
 				}
+				assert(result < 32);
+				code << static_cast<char>(result);
 			}
 			break;
 		}
