@@ -433,6 +433,10 @@ PreservedAnalyses SIMDTransformPass::run(Function& F, FunctionAnalysisManager& F
 					I.getOpcode() == Instruction::URem || I.getOpcode() == Instruction::SRem)
 					&& I.getType()->isVectorTy())
 				needToBreak = lowerGeneralUnsupportedVectorOperation(I);
+			// There is no multiplication of 8-bit lanes in Wasm SIMD
+			else if (I.getOpcode() == Instruction::Mul && I.getType()->isVectorTy() &&
+					I.getType()->getScalarSizeInBits() == 8)
+				needToBreak = lowerGeneralUnsupportedVectorOperation(I);
 			else if (isa<CastInst>(I) && needsCastLowering(cast<CastInst>(I)))
 				needToBreak = lowerCast(cast<CastInst>(I));
 			else if (isa<BitCastInst>(I) && I.getOperand(0)->getType()->isVectorTy()
