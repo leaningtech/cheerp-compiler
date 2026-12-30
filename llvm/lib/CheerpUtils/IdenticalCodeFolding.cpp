@@ -404,7 +404,18 @@ bool IdenticalCodeFolding::equivalentInstruction(const llvm::Instruction* A, con
 			const Value * calledValue = ci->getCalledOperand();
 			const FunctionType* fTy = ci->getFunctionType();
 			if (ci->isInlineAsm())
-				return CacheAndReturn(true); // We only allow empty asm statements, so they're always the same
+			{
+				// We only allow empty asm statements, but the result of one is the input
+				// which is tied to the output: the constraints and the arguments matter
+				if (calledValue != cast<CallInst>(B)->getCalledOperand())
+					return CacheAndReturn(false);
+				for (unsigned i = 0; i < fTy->getNumParams(); i++)
+				{
+					if (!equivalentOperand(ci->getOperand(i), B->getOperand(i)))
+						return CacheAndReturn(false);
+				}
+				return CacheAndReturn(true);
+			}
 
 			if (calledFunc)
 			{
