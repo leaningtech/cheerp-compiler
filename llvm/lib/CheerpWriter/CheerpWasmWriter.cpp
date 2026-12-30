@@ -3672,7 +3672,19 @@ bool CheerpWasmWriter::compileInlineInstruction(WasmBuffer& code, const Instruct
 		{
 			const Value* op = I.getOperand(0);
 			compileOperand(code, op);
-			if(!I.getOperand(0)->getType()->isVectorTy() && !isSignedLoad(op))
+			if (const FixedVectorType* destVecType = dyn_cast<FixedVectorType>(I.getType()))
+			{
+				// The element is in the low bits of its lane. The shifts work on lanes
+				// as wide as the destination element, the rest is not defined anyway.
+				const unsigned srcWidth = op->getType()->getScalarSizeInBits();
+				const unsigned destWidth = destVecType->getScalarSizeInBits();
+				if (srcWidth == 1)
+					encodeVectorBooleanExtension(code, op, destWidth);
+				else
+					encodeVectorSignExtension(code, destWidth, srcWidth);
+				break;
+			}
+			if(!isSignedLoad(op))
 			{
 				uint32_t bitWidth = I.getOperand(0)->getType()->getIntegerBitWidth();
 				if (bitWidth < 32)
