@@ -4248,10 +4248,16 @@ void CheerpWasmWriter::compileLocalStore(WasmBuffer& code, const llvm::Value* v,
 		else
 			report_fatal_error("Unsupported value type in the locals stack");
 	};
+	llvm::Type* valueType = v->getType();
+	// A slot is 8 bytes and cannot hold a vector, and the CheerpOS interpreter cannot deal with
+	// v128 anyway, so vectors are not stored. This only matters if the function is stopped at
+	// a fork while a vector is live. The proper fix needs wider slots, or to keep such vectors
+	// in the linear stack.
+	if(valueType->isVectorTy())
+		return;
 	// We might be in the middle of rendering another instruction, with its operands on the stack.
 	// Make sure the values are loaded from their locals
 	teeLocals.addIndentation(code);
-	llvm::Type* valueType = v->getType();
 	if(const Argument* arg = dyn_cast<Argument>(v))
 	{
 		encodeInst(WasmU32Opcode::GET_LOCAL, localsStackReservedLocal, code);
