@@ -685,91 +685,37 @@ void CheerpWasmWriter::encodeConstantDataVector(WasmBuffer& code, const llvm::Co
 
 void CheerpWasmWriter::encodeConstantVector(WasmBuffer& code, const llvm::ConstantVector* cv)
 {
-	// Loop over each element, encode it into the bytes array, then write the bytes array
+	// A vector with fewer than 128 bits keeps each element in the low bits of a lane of 128 / N bits
 	const FixedVectorType* vecType = cv->getType();
 	const unsigned num = vecType->getNumElements();
+	const unsigned laneBytes = 16 / num;
+	const unsigned elementBits = targetData.getTypeSizeInBits(vecType->getElementType());
 	char bytes[16];
 	memset(bytes, 0, 16);
-	int offset = 0;
-	Constant* element;
-	Type* type;
 	for (unsigned i = 0; i < num; i++)
 	{
-		element = cv->getAggregateElement(i);
-		if (ConstantInt* ci = dyn_cast<ConstantInt>(element))
+		const Constant* element = cv->getAggregateElement(i);
+		uint64_t bits = 0;
+		if (const ConstantInt* ci = dyn_cast<ConstantInt>(element))
 		{
-			int width = ci->getBitWidth();
-			// If it's a boolean, calculate the correct size by the number of elements.
-			if (width == 1)
-				width = 128 / vecType->getNumElements();
-			if (width == 8)
-				bytes[offset] = ci->getZExtValue();
-			else if (width == 16)
-				support::endian::write16le(bytes + offset, ci->getZExtValue());
-			else if (width == 32)
-				support::endian::write32le(bytes + offset, ci->getZExtValue());
-			else if (width == 64)
-				support::endian::write64le(bytes + offset, ci->getZExtValue());
-			offset += width / 8;
-		}
-		else if (ConstantFP* cf = dyn_cast<ConstantFP>(element))
-		{
-			if (cf->getType()->isDoubleTy())
-			{
-				support::endian::write64le(bytes + offset, cf->getValueAPF().convertToDouble());
-				offset += 8;
-			}
+			// A boolean is true when the whole lane is set
+			if (elementBits == 1)
+				bits = ci->isZero() ? 0 : ~0ull;
 			else
-			{
-				assert(cf->getType()->isFloatTy());
-				support::endian::write32le(bytes + offset, cf->getValueAPF().convertToFloat());
-				offset += 4;
-			}
+				bits = ci->getZExtValue();
 		}
-		else if (isa<ConstantPointerNull>(element))
-		{
-			support::endian::write32le(bytes + offset, 0);
-			offset += 4;
-		}
-		else if (UndefValue* uv = dyn_cast<UndefValue>(element))
-		{
-			type = uv->getType();
-			if (type->isIntegerTy(32) || type->isFloatTy() || type->isPointerTy())
-			{
-				support::endian::write32le(bytes + offset, 0);
-				offset += 4;
-			}
-			else if (type->isIntegerTy(64) || type->isDoubleTy())
-			{
-				support::endian::write64le(bytes + offset, 0);
-				offset += 8;
-			}
-			else if (type->isIntegerTy(16))
-			{
-				support::endian::write16le(bytes + offset, 0);
-				offset += 2;
-			}
-			else if (type->isIntegerTy(8))
-			{
-				bytes[offset] = 0;
-				offset++;
-			}
-			else
-				llvm::report_fatal_error("Unimplemented type for UndefValue");
-		}
-		else if (GlobalVariable* gv = dyn_cast<GlobalVariable>(element))
-		{
-			uint32_t address = linearHelper.getGlobalVariableAddress(gv);
-			support::endian::write32le(bytes + offset, address);
-			offset += 4;
-		}
-		else if (Function* f = dyn_cast<Function>(element))
+		else if (const ConstantFP* cf = dyn_cast<ConstantFP>(element))
+			bits = cf->getValueAPF().bitcastToAPInt().getZExtValue();
+		else if (isa<ConstantPointerNull>(element) || isa<UndefValue>(element))
+			bits = 0;
+		else if (const GlobalVariable* gv = dyn_cast<GlobalVariable>(element))
+			bits = linearHelper.getGlobalVariableAddress(gv);
+		else if (const Function* f = dyn_cast<Function>(element))
 		{
 			if (linearHelper.functionHasAddress(f))
 			{
-				uint32_t addr = linearHelper.getFunctionAddress(f);
-				assert(addr && "function address is zero (aka nullptr conflict)");
-				encodeInst(WasmS32Opcode::I32_CONST, addr, code);
+				bits = linearHelper.getFunctionAddress(f);
+				assert(bits && "function address is zero (aka nullptr conflict)");
 			}
 			else
 			{
@@ -777,12 +723,13 @@ void CheerpWasmWriter::encodeConstantVector(WasmBuffer& code, const llvm::Consta
 				// TODO: This improve the robustness of the compiler, but it might generate unexpected behavor
 				//       if the address is ever explicitly compared to 0
 				assert(f->empty());
-				encodeInst(WasmS32Opcode::I32_CONST, 0, code);
 			}
-			offset += 4;
 		}
 		else
 			llvm::report_fatal_error("Unimplemented type for encodeConstantVector");
+		const unsigned elementBytes = elementBits == 1 ? laneBytes : elementBits / 8;
+		for (unsigned j = 0; j < elementBytes; j++)
+			bytes[i * laneBytes + j] = bits >> (j * 8);
 	}
 	code << static_cast<char>(WasmOpcode::SIMD);
 	encodeULEB128(static_cast<uint64_t>(WasmSIMDOpcode::V128_CONST), code);
