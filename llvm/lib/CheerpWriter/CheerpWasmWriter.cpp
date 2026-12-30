@@ -893,6 +893,55 @@ void CheerpWasmWriter::encodeVectorElementMask(WasmBuffer& code, unsigned numEle
 	encodeInst(WasmSIMDOpcode::V128_AND, code);
 }
 
+void CheerpWasmWriter::encodeVectorSignExtension(WasmBuffer& code, unsigned laneWidth, unsigned elementWidth)
+{
+	// Sign extend the low elementWidth bits of every lane of laneWidth bits. These are
+	// the lanes of the shifts, they can be narrower than the lanes of the vector.
+	if (elementWidth >= laneWidth)
+		return;
+	WasmSIMDOpcode shl, shr;
+	if (laneWidth == 8)
+	{
+		shl = WasmSIMDOpcode::I8x16_SHL;
+		shr = WasmSIMDOpcode::I8x16_SHR_S;
+	}
+	else if (laneWidth == 16)
+	{
+		shl = WasmSIMDOpcode::I16x8_SHL;
+		shr = WasmSIMDOpcode::I16x8_SHR_S;
+	}
+	else if (laneWidth == 32)
+	{
+		shl = WasmSIMDOpcode::I32x4_SHL;
+		shr = WasmSIMDOpcode::I32x4_SHR_S;
+	}
+	else
+	{
+		assert(laneWidth == 64);
+		shl = WasmSIMDOpcode::I64x2_SHL;
+		shr = WasmSIMDOpcode::I64x2_SHR_S;
+	}
+	encodeInst(WasmS32Opcode::I32_CONST, laneWidth - elementWidth, code);
+	encodeInst(shl, code);
+	encodeInst(WasmS32Opcode::I32_CONST, laneWidth - elementWidth, code);
+	encodeInst(shr, code);
+}
+
+void CheerpWasmWriter::encodeVectorBooleanExtension(WasmBuffer& code, const llvm::Value* boolVector, unsigned neededWidth)
+{
+	// A comparison only sets the bits of the elements that it compares. This makes
+	// sure that the low neededWidth bits of every lane are set for true.
+	if (const CmpInst* ci = dyn_cast<CmpInst>(boolVector))
+	{
+		Type* elementType = cast<FixedVectorType>(ci->getOperand(0)->getType())->getElementType();
+		const unsigned comparedWidth = targetData.getTypeSizeInBits(elementType);
+		if (comparedWidth >= neededWidth)
+			return;
+	}
+	// No element is narrower than 8 bits, so the low byte of the lane is always valid
+	encodeVectorSignExtension(code, neededWidth, 8);
+}
+
 void CheerpWasmWriter::encodeLoadingShuffle(WasmBuffer& code, const llvm::FixedVectorType* vecType)
 {
 	// This function will encode a shuffle instruction that is used to support vectors
@@ -3609,7 +3658,11 @@ bool CheerpWasmWriter::compileInlineInstruction(WasmBuffer& code, const Instruct
 				}
 				compileCondition(code, si.getCondition(), /*booleanInvert*/false);
 				if (si.getCondition()->getType()->isVectorTy())
+				{
+					Type* elementType = cast<FixedVectorType>(Ty)->getElementType();
+					encodeVectorBooleanExtension(code, si.getCondition(), targetData.getTypeSizeInBits(elementType));
 					encodeInst(WasmSIMDOpcode::V128_BITSELECT, code);
+				}
 				else
 					encodeInst(WasmOpcode::SELECT, code);
 			}
