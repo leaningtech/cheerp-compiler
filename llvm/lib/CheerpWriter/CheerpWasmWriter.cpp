@@ -908,19 +908,54 @@ void CheerpWasmWriter::encodeVectorIntToFP(WasmBuffer& code, const llvm::CastIns
 {
 	const FixedVectorType* srcType = cast<FixedVectorType>(ci.getSrcTy());
 	const FixedVectorType* destType = cast<FixedVectorType>(ci.getDestTy());
-	assert(srcType->getElementType()->isIntegerTy(32));
+	const unsigned srcWidth = srcType->getScalarSizeInBits();
+	// Wasm only converts from 32-bit lanes, SIMDTransform expands the conversions from 64-bit integers
+	if (srcWidth > 32)
+	{
+		llvm::errs() << ci << "\n";
+		llvm::report_fatal_error("Instruction not supported");
+	}
+	// The elements are in the low bits of 32-bit or 64-bit lanes, and the conversion
+	// reads 32-bit lanes: extend the elements to that size.
+	if (isSigned)
+		encodeVectorSignExtension(code, 32, srcWidth);
+	else if (srcWidth < 32)
+		encodeVectorElementMask(code, 4, srcWidth);
 	if (destType->getElementType()->isFloatTy())
 	{
 		encodeInst(isSigned ? WasmSIMDOpcode::F32x4_CONVERT_I32x4_S : WasmSIMDOpcode::F32x4_CONVERT_I32x4_U, code);
 	}
-	else if (destType->getElementType()->isDoubleTy())
+	else
 	{
+		assert(destType->getElementType()->isDoubleTy());
+		// The conversion takes the two low 32-bit lanes, our elements are in 64-bit lanes
+		encodeStoringShuffle(code, FixedVectorType::get(Type::getInt32Ty(module.getContext()), 2));
 		encodeInst(isSigned ? WasmSIMDOpcode::F64x2_CONVERT_LOW_I32x4_S : WasmSIMDOpcode::F64x2_CONVERT_LOW_I32x4_U, code);
 	}
-	else
+}
+
+void CheerpWasmWriter::encodeVectorFPToInt(WasmBuffer& code, const llvm::CastInst& ci, bool isSigned)
+{
+	const FixedVectorType* srcType = cast<FixedVectorType>(ci.getSrcTy());
+	const FixedVectorType* destType = cast<FixedVectorType>(ci.getDestTy());
+	const unsigned destWidth = destType->getScalarSizeInBits();
+	// Wasm only converts to 32-bit lanes, SIMDTransform expands the conversions to 64-bit integers
+	if (destWidth > 32)
 	{
 		llvm::errs() << ci << "\n";
 		llvm::report_fatal_error("Instruction not supported");
+	}
+	// NOTE: These saturate where the scalar opcodes trap. An out of range value is undefined in LLVM.
+	if (srcType->getElementType()->isFloatTy())
+	{
+		encodeInst(isSigned ? WasmSIMDOpcode::I32x4_TRUNC_SAT_F32x4_S : WasmSIMDOpcode::I32x4_TRUNC_SAT_F32x4_U, code);
+	}
+	else
+	{
+		assert(srcType->getElementType()->isDoubleTy());
+		encodeInst(isSigned ? WasmSIMDOpcode::I32x4_TRUNC_SAT_F64x2_S_ZERO : WasmSIMDOpcode::I32x4_TRUNC_SAT_F64x2_U_ZERO, code);
+		// The results are in the two low 32-bit lanes, move them to the 64-bit lanes
+		encodeLoadingShuffle(code, FixedVectorType::get(Type::getInt32Ty(module.getContext()), 2));
 	}
 }
 
@@ -3686,6 +3721,12 @@ bool CheerpWasmWriter::compileInlineInstruction(WasmBuffer& code, const Instruct
 		}
 		case Instruction::FPToSI:
 		{
+			if (I.getType()->isVectorTy())
+			{
+				compileOperand(code, I.getOperand(0));
+				encodeVectorFPToInt(code, cast<CastInst>(I), true);
+				break;
+			}
 			// Wasm opcodes traps on invalid values, we need to do an explicit check if requested
 			if(!AvoidWasmTraps)
 			{
@@ -3762,6 +3803,12 @@ bool CheerpWasmWriter::compileInlineInstruction(WasmBuffer& code, const Instruct
 		}
 		case Instruction::FPToUI:
 		{
+			if (I.getType()->isVectorTy())
+			{
+				compileOperand(code, I.getOperand(0));
+				encodeVectorFPToInt(code, cast<CastInst>(I), false);
+				break;
+			}
 			// Wasm opcodes traps on invalid values, we need to do an explicit check if requested
 			if(!AvoidWasmTraps)
 			{

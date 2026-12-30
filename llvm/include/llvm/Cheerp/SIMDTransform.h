@@ -31,6 +31,8 @@ private:
 	bool lowerSplat(llvm::Instruction& I);
 	bool lowerGeneralUnsupportedVectorOperation(llvm::Instruction& I);
 	bool lowerVectorToScalarBitcast(Instruction& I);
+	bool lowerCast(llvm::CastInst& I);
+	bool needsCastLowering(const llvm::CastInst& I);
 	bool isVariableExtractOrInsert(llvm::Instruction& I);
 	std::vector<llvm::Instruction*> deleteList;
 	AllocaInst* extractInsertAlloca;

@@ -362,6 +362,43 @@ bool SIMDTransformPass::lowerVectorToScalarBitcast(Instruction& I)
 	return false;
 }
 
+bool SIMDTransformPass::needsCastLowering(const CastInst& I)
+{
+	// Wasm SIMD converts between floating point and 32-bit integers only, the writer
+	// extends and truncates narrower integers around the conversion
+	if (!I.getType()->isVectorTy())
+		return false;
+	switch (I.getOpcode())
+	{
+		case Instruction::FPToSI:
+		case Instruction::FPToUI:
+			return I.getType()->getScalarSizeInBits() > 32;
+		case Instruction::SIToFP:
+		case Instruction::UIToFP:
+			return I.getOperand(0)->getType()->getScalarSizeInBits() > 32;
+		default:
+			return false;
+	}
+}
+
+bool SIMDTransformPass::lowerCast(CastInst& I)
+{
+	// Extract every element, convert it on its own, and insert it into a result vector
+	const FixedVectorType* vecType = cast<FixedVectorType>(I.getType());
+	const unsigned amount = vecType->getNumElements();
+	IRBuilder<> Builder(&I);
+	Value* newVector = UndefValue::get(I.getType());
+	for (unsigned i = 0; i < amount; i++)
+	{
+		Value* extract = Builder.CreateExtractElement(I.getOperand(0), i);
+		Value* converted = Builder.CreateCast(I.getOpcode(), extract, vecType->getElementType());
+		newVector = Builder.CreateInsertElement(newVector, converted, i);
+	}
+	I.replaceAllUsesWith(newVector);
+	deleteList.push_back(&I);
+	return false;
+}
+
 bool SIMDTransformPass::isVariableExtractOrInsert(Instruction& I)
 {
 	return (I.getOpcode() == Instruction::ExtractElement && !isa<ConstantInt>(I.getOperand(1))) || 
@@ -393,6 +430,8 @@ PreservedAnalyses SIMDTransformPass::run(Function& F, FunctionAnalysisManager& F
 					I.getOpcode() == Instruction::URem || I.getOpcode() == Instruction::SRem)
 					&& I.getType()->isVectorTy())
 				needToBreak = lowerGeneralUnsupportedVectorOperation(I);
+			else if (isa<CastInst>(I) && needsCastLowering(cast<CastInst>(I)))
+				needToBreak = lowerCast(cast<CastInst>(I));
 			else if (isa<BitCastInst>(I) && I.getOperand(0)->getType()->isVectorTy()
 					&& !I.getType()->isVectorTy())
 				needToBreak = lowerVectorToScalarBitcast(I);
