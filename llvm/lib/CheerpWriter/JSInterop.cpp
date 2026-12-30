@@ -369,6 +369,17 @@ void CheerpWriter::compileInlineAsm(const CallInst& ci)
 		}
 		return p - numOutputs;
 	};
+	if(str.empty() && !ci.getType()->isVoidTy())
+	{
+		// An empty statement is a compiler barrier and does not change its operands,
+		// but we still need an expression for the result. An output which is tied
+		// to an input has the value of that input, any other output is undefined.
+		if(numOutputs == 1 && constraints[0].hasMatchingInput())
+			compileOperand(ci.getOperand(getInputParamIndex(0)), HIGHEST);
+		else
+			compileOperand(UndefValue::get(ci.getType()), HIGHEST);
+		return;
+	}
 	for(unsigned i=0;i<str.size();i++)
 	{
 		if(needsParamIndex)
