@@ -207,9 +207,12 @@ bool SIMDTransformPass::lowerIntrinsic(Instruction& I)
 		}
 		case Intrinsic::pow:
 		case Intrinsic::copysign:
+		case Intrinsic::minnum:
+		case Intrinsic::maxnum:
 			if (!ii.getType()->isVectorTy())
 				return false;
 			return lowerBinaryIntrinsic(ii);
+		case Intrinsic::round:
 		case Intrinsic::sin:
 		case Intrinsic::cos:
 		case Intrinsic::exp:
