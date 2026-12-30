@@ -804,18 +804,21 @@ void CheerpWasmWriter::encodeExtractLane(WasmBuffer& code, const llvm::ExtractEl
 		index *= scaleFactor;
 	}
 	compileOperand(code, eei.getVectorOperand());
-	if (elementType->isIntegerTy(32) || elementType->isPointerTy() || (elementType->isIntegerTy(1) && num == 4))
-		encodeInst(WasmSIMDU32Opcode::I32x4_EXTRACT_LANE, index, code);
-	else if (elementType->isIntegerTy(64) || (elementType->isIntegerTy(1) && num == 2))
+	if (elementType->isIntegerTy(1))
 	{
-		encodeInst(WasmSIMDU32Opcode::I64x2_EXTRACT_LANE, index, code);
-		// If the vector holds booleans, resize to i32.
-		if (elementType->isIntegerTy(1))
-			encodeInst(WasmOpcode::I32_WRAP_I64, code);
+		// A comparison sets the bits of the elements which it compares, the rest of
+		// the lane is not defined. The low byte of the lane is always valid.
+		encodeInst(WasmSIMDU32Opcode::I8x16_EXTRACT_LANE_U, index * (16 / num), code);
+		encodeInst(WasmS32Opcode::I32_CONST, 1, code);
+		encodeInst(WasmOpcode::I32_AND, code);
 	}
-	else if (elementType->isIntegerTy(16) || (elementType->isIntegerTy(1) && num == 8))
+	else if (elementType->isIntegerTy(32) || elementType->isPointerTy())
+		encodeInst(WasmSIMDU32Opcode::I32x4_EXTRACT_LANE, index, code);
+	else if (elementType->isIntegerTy(64))
+		encodeInst(WasmSIMDU32Opcode::I64x2_EXTRACT_LANE, index, code);
+	else if (elementType->isIntegerTy(16))
 		encodeInst(WasmSIMDU32Opcode::I16x8_EXTRACT_LANE_U, index, code);
-	else if (elementType->isIntegerTy(8) || (elementType->isIntegerTy(1) && num == 16))
+	else if (elementType->isIntegerTy(8))
 		encodeInst(WasmSIMDU32Opcode::I8x16_EXTRACT_LANE_U, index, code);
 	else if (elementType->isFloatTy())
 		encodeInst(WasmSIMDU32Opcode::F32x4_EXTRACT_LANE, index, code);
@@ -861,24 +864,28 @@ void CheerpWasmWriter::encodeReplaceLane(WasmBuffer& code, const llvm::InsertEle
 		llvm::report_fatal_error("unhandled type for insert element");
 }
 
-void CheerpWasmWriter::encodeVectorTruncation(WasmBuffer& code, const llvm::Instruction& I)
+void CheerpWasmWriter::encodeVectorElementMask(WasmBuffer& code, unsigned numElements, unsigned elementWidth)
 {
-	// We zero out the now unused lanes.
-	const CastInst& ci = cast<CastInst>(I);
-	const FixedVectorType* destVecType = cast<FixedVectorType>(ci.getDestTy());
-	const unsigned amount = destVecType->getNumElements();
-	const unsigned elementWidth = destVecType->getScalarSizeInBits();
-	const unsigned fakeWidth = 128 / amount;
+	// A vector with fewer than 128 bits keeps each element in the low bits of a
+	// lane of 128 / numElements bits. The rest of the lane is not defined, like
+	// the high part of the local of a small integer. This clears the bits of
+	// each lane above elementWidth, for the users which read more than the element.
+	const unsigned laneWidth = 128 / numElements;
+	if (elementWidth >= laneWidth)
+		return;
 	// We need to create a vector to function as a mask. This will be a vector with 16 bytes.
 	unsigned currentWidth = 0;
 	SmallVector<uint8_t, 16> mask;
 	for (unsigned i = 0; i < 16; i++)
 	{
-		if (currentWidth < elementWidth)
-			mask.push_back(-1);
-		else
-			mask.push_back(0);
-		currentWidth = (currentWidth + 8) % fakeWidth;
+		// The elements take whole bytes, except for a boolean which keeps the low bit
+		uint8_t maskByte = 0;
+		if (elementWidth == 1)
+			maskByte = currentWidth == 0 ? 0x01 : 0;
+		else if (currentWidth < elementWidth)
+			maskByte = 0xff;
+		mask.push_back(maskByte);
+		currentWidth = (currentWidth + 8) % laneWidth;
 	}
 	Value* maskVector = ConstantDataVector::get(module.getContext(), mask);
 	const ConstantDataVector* cdv = cast<ConstantDataVector>(maskVector);
@@ -3564,8 +3571,8 @@ bool CheerpWasmWriter::compileInlineInstruction(WasmBuffer& code, const Instruct
 			compileOperand(code, I.getOperand(0));
 			if (I.getOperand(0)->getType()->isIntegerTy(64))
 				encodeInst(WasmOpcode::I32_WRAP_I64, code);
-			else if (I.getOperand(0)->getType()->isVectorTy())
-				encodeVectorTruncation(code, I);
+			// A vector keeps the same lanes, and the part of the lane above the
+			// element is not defined: there is nothing to do
 			break;
 		}
 		case Instruction::Ret:
@@ -3912,9 +3919,13 @@ bool CheerpWasmWriter::compileInlineInstruction(WasmBuffer& code, const Instruct
 		}
 		case Instruction::ZExt:
 		{
-			if (I.getType()->isVectorTy())
+			if (const FixedVectorType* srcVecType = dyn_cast<FixedVectorType>(I.getOperand(0)->getType()))
 			{
 				compileOperand(code, I.getOperand(0));
+				// The source and the destination use the same lanes, but the part of the
+				// lane above the source element is not defined. A boolean has all the bits
+				// of its element set for true, and keeps the low one.
+				encodeVectorElementMask(code, srcVecType->getNumElements(), srcVecType->getScalarSizeInBits());
 				break;
 			}
 			compileUnsignedInteger(code, I.getOperand(0));

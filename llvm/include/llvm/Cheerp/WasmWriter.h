@@ -551,7 +551,7 @@ public:
 	void encodeConstantVector(WasmBuffer& code, const llvm::ConstantVector* cv);
 	void encodeExtractLane(WasmBuffer& code, const llvm::ExtractElementInst& eei);
 	void encodeReplaceLane(WasmBuffer& code, const llvm::InsertElementInst& iei);
-	void encodeVectorTruncation(WasmBuffer& code, const llvm::Instruction& I);
+	void encodeVectorElementMask(WasmBuffer& code, unsigned numElements, unsigned elementWidth);
 	void encodeLoadingShuffle(WasmBuffer& code, const llvm::FixedVectorType* vecType);
 	void encodeStoringShuffle(WasmBuffer& code, const llvm::FixedVectorType* vecType);
 	void encodeBranchHint(const llvm::BranchInst* BI, const bool IfNot, WasmBuffer& code);

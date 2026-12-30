@@ -265,29 +265,13 @@ struct SIMDLoweringVisitor: public InstVisitor<SIMDLoweringVisitor, VectorParts>
 	{
 		// This is an extension cast with the source vector being lower or equal to 128 bits.
 		// If the destination vector is also lower than or equal to 128 bits,
-		// we don't have to do anything, unless it the source was a vector of booleans.
+		// we don't have to do anything.
 		// If however, the destination vector is larger than 128 bits, we need to lower.
 		FixedVectorType* destVecType = cast<FixedVectorType>(I.getDestTy());
 		const unsigned destWidth = cheerp::getVectorBitwidth(destVecType);
 		IRBuilder<> Builder(&I);
 		if (destWidth <= 128)
-		{
-			// If we're zero-extending a vector of booleans, add a masking instruction.
-			// This is necessary because in WebAssembly, vectors of booleans are all ones for true.
-			const FixedVectorType* srcVecType = cast<FixedVectorType>(I.getSrcTy());
-			if (srcVecType->getElementType()->isIntegerTy(1) && isa<ZExtInst>(I))
-			{
-				Value* ZExtCast = &I;
-				Constant* singleOne = ConstantInt::get(destVecType->getElementType(), 1);
-				Constant* vectorOne = ConstantDataVector::getSplat(destVecType->getNumElements(), singleOne);
-				Builder.SetInsertPoint(I.getNextNode());
-				Instruction* mask = cast<Instruction>(Builder.CreateAnd(ZExtCast, vectorOne));
-				I.replaceAllUsesWith(mask);
-				changed = true;
-				mask->setOperand(0, ZExtCast);
-			}
 			return VectorParts();
-		}
 
 		const unsigned amount = destVecType->getNumElements();
 		Type* newType = destVecType->getElementType();
