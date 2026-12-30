@@ -10311,12 +10311,30 @@ public:
     }
     if (!Ty->isVoidType() && Ty->isIncompleteType())
       return false;
+    if (classifySplitVector(Ty, AI))
+      return true;
     AI = IsReturn ? DefaultABIInfo::classifyReturnType(Ty)
                   : DefaultABIInfo::classifyArgumentType(Ty);
     return true;
   }
 
 private:
+  /// A Wasm value holds 128 bits, and the backend keeps a vector in one value
+  /// only when it has 2, 4, 8 or 16 elements. It splits any other vector into
+  /// its elements (SIMDLowering), which cannot be done across a call, so
+  /// those are passed and returned in memory.
+  bool classifySplitVector(QualType Ty, ABIArgInfo &AI) const {
+    const VectorType *VT = Ty->getAs<VectorType>();
+    if (!VT)
+      return false;
+    unsigned Num = VT->getNumElements();
+    if (Num >= 2 && Num <= 16 && llvm::isPowerOf2_32(Num) &&
+        getContext().getTypeSize(Ty) <= 128)
+      return false;
+    AI = getNaturalAlignIndirect(Ty);
+    return true;
+  }
+
   static bool isReturnedDirectly(QualType RetTy) {
     if(auto* RT = RetTy->getAsStructureType()) {
       if(auto* RD = RT->getAsCXXRecordDecl()) {
@@ -10375,6 +10393,10 @@ private:
         (!getTarget().getTriple().isCheerpWasmStandalone() ||
          isInStdNamespace(RT->getDecl())))
       return false;
+    // The class stays indirect when its element would be
+    ABIArgInfo ElementAI;
+    if (classifySplitVector(Element, ElementAI))
+      return false;
     AI = ABIArgInfo::getDirect(CGT.ConvertType(Element));
     return true;
   }
@@ -10385,11 +10407,15 @@ private:
     ABIArgInfo AI;
     if (classifyTransparentRecord(RetTy, AI))
       return AI;
+    if (classifySplitVector(RetTy, AI))
+      return AI;
     return DefaultABIInfo::classifyReturnType(RetTy);
   };
   ABIArgInfo classifyArgumentType(QualType Ty) const {
     ABIArgInfo AI;
     if (classifyTransparentRecord(Ty, AI))
+      return AI;
+    if (classifySplitVector(Ty, AI))
       return AI;
     return DefaultABIInfo::classifyArgumentType(Ty);
   };
