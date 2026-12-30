@@ -3300,6 +3300,11 @@ bool CheerpWasmWriter::compileInlineInstruction(WasmBuffer& code, const Instruct
 						//Handled below inside if (isWasmIntrinsic(calledFunction))
 						break;
 					}
+					case Intrinsic::roundeven:
+					{
+						// Only vectors get here, they are handled below
+						break;
+					}
 					case Intrinsic::cos:
 					case Intrinsic::exp:
 					case Intrinsic::log:
@@ -3456,6 +3461,46 @@ bool CheerpWasmWriter::compileInlineInstruction(WasmBuffer& code, const Instruct
 							encodeInst(WasmSIMDOpcode::F32x4_SQRT, code);
 						else
 							encodeInst(WasmSIMDOpcode::F64x2_SQRT, code);
+						return false;
+					}
+					else if (id == Intrinsic::ceil)
+					{
+						Type* et = cast<FixedVectorType>(ci.getOperand(0)->getType())->getElementType();
+						assert(et->isFloatTy() || et->isDoubleTy());
+						if (et->isFloatTy())
+							encodeInst(WasmSIMDOpcode::F32x4_CEIL, code);
+						else
+							encodeInst(WasmSIMDOpcode::F64x2_CEIL, code);
+						return false;
+					}
+					else if (id == Intrinsic::floor)
+					{
+						Type* et = cast<FixedVectorType>(ci.getOperand(0)->getType())->getElementType();
+						assert(et->isFloatTy() || et->isDoubleTy());
+						if (et->isFloatTy())
+							encodeInst(WasmSIMDOpcode::F32x4_FLOOR, code);
+						else
+							encodeInst(WasmSIMDOpcode::F64x2_FLOOR, code);
+						return false;
+					}
+					else if (id == Intrinsic::trunc)
+					{
+						Type* et = cast<FixedVectorType>(ci.getOperand(0)->getType())->getElementType();
+						assert(et->isFloatTy() || et->isDoubleTy());
+						if (et->isFloatTy())
+							encodeInst(WasmSIMDOpcode::F32x4_TRUNC, code);
+						else
+							encodeInst(WasmSIMDOpcode::F64x2_TRUNC, code);
+						return false;
+					}
+					else if (id == Intrinsic::roundeven)
+					{
+						Type* et = cast<FixedVectorType>(ci.getOperand(0)->getType())->getElementType();
+						assert(et->isFloatTy() || et->isDoubleTy());
+						if (et->isFloatTy())
+							encodeInst(WasmSIMDOpcode::F32x4_NEAREST, code);
+						else
+							encodeInst(WasmSIMDOpcode::F64x2_NEAREST, code);
 						return false;
 					}
 				}
