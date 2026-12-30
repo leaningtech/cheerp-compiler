@@ -12,6 +12,7 @@
 #ifndef CHEERP_SIMD_TRANSFORM_H
 #define CHEERP_SIMD_TRANSFORM_H
 
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/IR/PassManager.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/IntrinsicInst.h"
@@ -36,7 +37,8 @@ private:
 	bool needsCastLowering(const llvm::CastInst& I);
 	bool isVariableExtractOrInsert(llvm::Instruction& I);
 	std::vector<llvm::Instruction*> deleteList;
-	AllocaInst* extractInsertAlloca;
+	// One slot for each vector type, a vector is spilled there to access an element by a variable index
+	llvm::DenseMap<llvm::Type*, llvm::AllocaInst*> extractInsertAllocas;
 public:
 	PreservedAnalyses run(llvm::Function& F, FunctionAnalysisManager& FAM);
 	static bool isRequired() { return true;}

@@ -32,6 +32,7 @@ bool SIMDTransformPass::lowerExtractOrInsert(Instruction& I)
 	Type* elementType = cast<VectorType>(vec->getType())->getElementType();
 	Value *variableOp = extract ? I.getOperand(1) : I.getOperand(2);
 	IRBuilder<> Builder(&I);
+	AllocaInst*& extractInsertAlloca = extractInsertAllocas[vec->getType()];
 	if (extractInsertAlloca == nullptr)
 	{
 		Builder.SetInsertPoint(F->getEntryBlock().getFirstNonPHI());
@@ -443,7 +444,7 @@ bool SIMDTransformPass::isVariableExtractOrInsert(Instruction& I)
 
 PreservedAnalyses SIMDTransformPass::run(Function& F, FunctionAnalysisManager& FAM)
 {
-	extractInsertAlloca = nullptr;
+	extractInsertAllocas.clear();
 	deleteList.clear();
 	bool needToBreak = false;
 	for (auto it = F.begin(); it != F.end(); it++)
