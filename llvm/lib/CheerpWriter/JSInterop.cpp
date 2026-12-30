@@ -360,6 +360,9 @@ void CheerpWriter::compileInlineAsm(const CallInst& ci)
 			return acc + (c.Type == InlineAsm::isOutput);
 		});
 	auto getInputParamIndex = [&](int p) {
+		// An output which is tied to an input ("+r" in the source) reads as that input
+		if (p < numOutputs && constraints[p].hasMatchingInput())
+			p = constraints[p].MatchingInput;
 		if (p - numOutputs < 0) {
 			llvm::errs() << str << "\n";
 			llvm::report_fatal_error("Cheerp: Output operands in the asm template are not supported");
