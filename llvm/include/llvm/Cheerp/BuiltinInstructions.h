@@ -151,6 +151,8 @@ namespace TypedBuiltinInstr
 	x(llvm::Intrinsic::maxnum, "fmaxf", "fmax") \
 	x(llvm::Intrinsic::minnum, "fminf", "fmin") \
 	x(llvm::Intrinsic::rint, "rintf", "rint") \
+	/* The C library has no roundeven, rint is the same in the default rounding mode */ \
+	x(llvm::Intrinsic::roundeven, "rintf", "rint") \
 	x(llvm::Intrinsic::round, "roundf", "round") \
 	x(llvm::Intrinsic::sin, "sinf", "sin") \
 	x(llvm::Intrinsic::cos, "cosf", "cos") \
