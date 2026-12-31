@@ -1053,7 +1053,7 @@ void CodeGenFunction::EmitNewArrayInitializer(
     }
 
     // Create the memset.
-    Builder.CreateMemSet(CurPtr, Builder.getInt8(0), RemainingSize, false);
+    Builder.CreateMemSet(CurPtr, Builder.getInt8(0), RemainingSize, false, getTarget().isByteAddressable());
     return true;
   };
 
