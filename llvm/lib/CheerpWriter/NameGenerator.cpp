@@ -509,9 +509,11 @@ void NameGenerator::generateCompressedNames(const Module& M, const GlobalDepsAna
 		arrayTypesFinished = array_it == arrayTypes.end();
 		resizeTypesFinished = resize_it == resizeTypes.end();
 	}
-	for(auto& tableIt: linearHelper.getFunctionTables())
+	// Only asm.js refers to the function tables by name
+	if(LinearOutput == AsmJs)
 	{
-		tableIt.second.name = nameHelper.makeGlobalName();
+		for(auto& tableIt: linearHelper.getFunctionTables())
+			tableIt.second.name = nameHelper.makeGlobalName();
 	}
 	// Generate the rest of the builtins
 	for(int i=IMUL;i<MEMORY;i++)
@@ -653,9 +655,11 @@ void NameGenerator::generateReadableNames(const Module& M, const GlobalDepsAnaly
 		else
 			resizemap.insert(std::make_pair(T, StringRef("resizeArray_literal" + std::to_string(resizemap.size()))));
 	}
-	for(auto& tableIt: linearHelper.getFunctionTables())
+	// Only asm.js refers to the function tables by name
+	if(LinearOutput == AsmJs)
 	{
-		tableIt.second.name = "__FUNCTION_TABLE_" + LinearMemoryHelper::getFunctionTableName(tableIt.first);
+		for(auto& tableIt: linearHelper.getFunctionTables())
+			tableIt.second.name = "__FUNCTION_TABLE_" + LinearMemoryHelper::getFunctionTableName(tableIt.first);
 	}
 	// Builtin funcions
 	builtins[IMUL] = "__imul";
