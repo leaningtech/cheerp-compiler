@@ -1492,7 +1492,20 @@ public:
     _LIBCPP_HIDE_FROM_ABI _LIBCPP_CONSTEXPR_SINCE_CXX20
     const value_type* c_str() const _NOEXCEPT {return data();}
     _LIBCPP_HIDE_FROM_ABI _LIBCPP_CONSTEXPR_SINCE_CXX20
-    const value_type* data() const _NOEXCEPT  {return std::__to_address(__get_pointer());}
+    const value_type* data() const _NOEXCEPT {
+#if defined(__CHEERP__) && !defined(__ASMJS__)
+        // Without the short string a string that never allocated has a null
+        // pointer, and we must still give a terminator. It is shared, which
+        // is safe since nothing can be written through this overload. A
+        // constant evaluated string always has an allocation, see
+        // __default_init.
+        if (!__libcpp_is_constant_evaluated() && __get_long_pointer() == nullptr) {
+            static const value_type __terminator[1] = {};
+            return __terminator;
+        }
+#endif
+        return std::__to_address(__get_pointer());
+    }
 #if _LIBCPP_STD_VER > 14 || defined(_LIBCPP_BUILDING_LIBRARY)
     _LIBCPP_HIDE_FROM_ABI _LIBCPP_CONSTEXPR_SINCE_CXX20
     value_type* data()             _NOEXCEPT  {return std::__to_address(__get_pointer());}
