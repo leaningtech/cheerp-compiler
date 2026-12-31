@@ -791,7 +791,7 @@ private:
 
 #endif // _LIBCPP_ABI_ALTERNATE_STRING_LAYOUT
 
-#ifndef __CHEERP__
+#if !defined(__CHEERP__) || defined(__ASMJS__)
     static_assert(sizeof(__short) == (sizeof(value_type) * (__min_cap + 1)), "__short has an unexpected size.");
 
     union __ulx{__long __lx; __short __lxx;};
@@ -806,12 +806,12 @@ private:
 
     struct __rep
     {
-#ifndef __CHEERP__
+#if !defined(__CHEERP__) || defined(__ASMJS__)
         union
         {
 #endif
             __long  __l;
-#ifndef __CHEERP__
+#if !defined(__CHEERP__) || defined(__ASMJS__)
             __short __s;
             __raw   __r;
         };
@@ -1118,7 +1118,7 @@ public:
   }
 
     _LIBCPP_HIDE_FROM_ABI _LIBCPP_CONSTEXPR_SINCE_CXX20 size_type capacity() const _NOEXCEPT {
-#ifndef __CHEERP__
+#if !defined(__CHEERP__) || defined(__ASMJS__)
         return (__is_long() ? __get_long_cap() : static_cast<size_type>(__min_cap)) - 1;
 #else
         {return __get_long_cap() ? __get_long_cap() -1 : 0;}
@@ -1712,7 +1712,7 @@ private:
     bool __is_long() const _NOEXCEPT {
         if (__libcpp_is_constant_evaluated())
             return true;
-#ifndef __CHEERP__
+#if !defined(__CHEERP__) || defined(__ASMJS__)
         return __r_.first().__s.__is_long_;
 #else
 	return true;
@@ -1749,7 +1749,7 @@ private:
     }
 
     _LIBCPP_CONSTEXPR _LIBCPP_HIDE_FROM_ABI static bool __fits_in_sso(size_type __sz) {
-#ifdef __CHEERP__
+#if defined(__CHEERP__) && !defined(__ASMJS__)
         return false;
 #else
         // SSO is disabled during constant evaluation because `__is_long` isn't constexpr friendly
@@ -1789,7 +1789,7 @@ private:
 
     _LIBCPP_HIDE_FROM_ABI _LIBCPP_CONSTEXPR_SINCE_CXX20
     void __set_short_size(size_type __s) _NOEXCEPT {
-#ifndef __CHEERP__
+#if !defined(__CHEERP__) || defined(__ASMJS__)
         _LIBCPP_ASSERT(__s < __min_cap, "__s should never be greater than or equal to the short string capacity");
         __r_.first().__s.__size_ = __s;
         __r_.first().__s.__is_long_ = false;
@@ -1798,7 +1798,7 @@ private:
 
     _LIBCPP_HIDE_FROM_ABI _LIBCPP_CONSTEXPR_SINCE_CXX20
     size_type __get_short_size() const _NOEXCEPT {
-#ifdef __CHEERP__
+#if defined(__CHEERP__) && !defined(__ASMJS__)
 	return 0;
 #else
         _LIBCPP_ASSERT(!__r_.first().__s.__is_long_, "String has to be short when trying to get the short size");
@@ -1838,14 +1838,14 @@ private:
         {return __r_.first().__l.__data_;}
     _LIBCPP_HIDE_FROM_ABI _LIBCPP_CONSTEXPR_SINCE_CXX20
     pointer __get_short_pointer() _NOEXCEPT
-#ifdef __CHEERP__
+#if defined(__CHEERP__) && !defined(__ASMJS__)
 	{return NULL;}
 #else
         {return pointer_traits<pointer>::pointer_to(__r_.first().__s.__data_[0]);}
 #endif
     _LIBCPP_HIDE_FROM_ABI _LIBCPP_CONSTEXPR_SINCE_CXX20
     const_pointer __get_short_pointer() const _NOEXCEPT
-#ifdef __CHEERP__
+#if defined(__CHEERP__) && !defined(__ASMJS__)
 	{return NULL;}
 #else
         {return pointer_traits<const_pointer>::pointer_to(__r_.first().__s.__data_[0]);}
@@ -1868,7 +1868,7 @@ private:
         if (__s < __min_cap) {
             if (__libcpp_is_constant_evaluated())
                 return static_cast<size_type>(__min_cap);
-#ifndef __CHEERP__
+#if !defined(__CHEERP__) || defined(__ASMJS__)
             else
                 return static_cast<size_type>(__min_cap) - 1;
 #endif
@@ -2201,7 +2201,7 @@ _LIBCPP_CONSTEXPR_SINCE_CXX20
 basic_string<_CharT, _Traits, _Allocator>::basic_string(const basic_string& __str)
     : __r_(__default_init_tag(), __alloc_traits::select_on_container_copy_construction(__str.__alloc()))
 {
-#ifndef __CHEERP__
+#if !defined(__CHEERP__) || defined(__ASMJS__)
     if (!__str.__is_long())
         __r_.first() = __str.__r_.first();
     else
@@ -2217,7 +2217,7 @@ basic_string<_CharT, _Traits, _Allocator>::basic_string(
     const basic_string& __str, const allocator_type& __a)
     : __r_(__default_init_tag(), __a)
 {
-#ifndef __CHEERP__
+#if !defined(__CHEERP__) || defined(__ASMJS__)
     if (!__str.__is_long())
         __r_.first() = __str.__r_.first();
     else
@@ -2566,7 +2566,7 @@ basic_string<_CharT, _Traits, _Allocator>::operator=(value_type __c)
     pointer __p;
     if (__is_long())
     {
-#ifdef __CHEERP__
+#if defined(__CHEERP__) && !defined(__ASMJS__)
         size_type __cap = capacity();
         if (__cap < 1)
         {
@@ -2596,7 +2596,7 @@ basic_string<_CharT, _Traits, _Allocator>::operator=(const basic_string& __str)
   if (this != &__str) {
     __copy_assign_alloc(__str);
     if (!__is_long()) {
-#ifndef __CHEERP__
+#if !defined(__CHEERP__) || defined(__ASMJS__)
       if (!__str.__is_long()) {
         __r_.first() = __str.__r_.first();
       } else {
@@ -2640,7 +2640,7 @@ basic_string<_CharT, _Traits, _Allocator>::__move_assign(basic_string& __str, tr
 #if _LIBCPP_STD_VER <= 14
     if (!is_nothrow_move_assignable<allocator_type>::value) {
       __set_short_size(0);
-#ifndef __CHEERP__
+#if !defined(__CHEERP__) || defined(__ASMJS__)
       traits_type::assign(__get_short_pointer()[0], value_type());
 #endif
     }
@@ -2652,7 +2652,7 @@ basic_string<_CharT, _Traits, _Allocator>::__move_assign(basic_string& __str, tr
     __str.__default_init();
   } else {
     __str.__set_short_size(0);
-#ifdef __CHEERP__
+#if defined(__CHEERP__) && !defined(__ASMJS__)
   __str.__r_.first() = __rep();
 #else
     traits_type::assign(__str.__get_short_pointer()[0], value_type());
@@ -3438,7 +3438,7 @@ basic_string<_CharT, _Traits, _Allocator>::__shrink_or_extend(size_type __target
 
     pointer __new_data, __p;
     bool __was_long, __now_long;
-#ifndef __CHEERP__
+#if !defined(__CHEERP__) || defined(__ASMJS__)
     if (__fits_in_sso(__target_capacity))
     {
         __was_long = true;
