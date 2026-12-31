@@ -2522,7 +2522,12 @@ basic_string<_CharT, _Traits, _Allocator>::__assign_no_alias(
     __invalidate_iterators_past(__n);
   } else {
     size_type __sz = __is_short ? __get_short_size() : __get_long_size();
+#if defined(__CHEERP__) && !defined(__ASMJS__)
+    // The capacity is 0 for a string with no allocation, there is no terminator to subtract
     __grow_by_and_replace(__cap, __n - __cap, __sz, 0, __sz, __n, __s);
+#else
+    __grow_by_and_replace(__cap - 1, __n - __cap + 1, __sz, 0, __sz, __n, __s);
+#endif
   }
   return *this;
 }
