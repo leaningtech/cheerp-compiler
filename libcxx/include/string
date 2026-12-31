@@ -3438,7 +3438,9 @@ void
 basic_string<_CharT, _Traits, _Allocator>::shrink_to_fit() _NOEXCEPT
 {
     size_type __target_capacity = __recommend(size());
-    if (__target_capacity == capacity()) return;
+    // In genericjs a string with no allocation has capacity 0, which is below
+    // any value of __recommend, and we must not allocate for it
+    if (__target_capacity >= capacity()) return;
 
     __shrink_or_extend(__target_capacity);
 }
