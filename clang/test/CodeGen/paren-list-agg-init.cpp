@@ -113,7 +113,8 @@ constexpr A a1(3.1, 2.0);
 constexpr auto a2 = static_cast<A>('c');
 // CHECK-DAG: [[B1:@.*b1.*]] = internal constant [[STRUCT_B]] { [[STRUCT_A]] { i8 99, double 0.000000e+00 }, i32 0 }, align 8
 constexpr B b1(A('c'));
-// CHECK-DAG: [[C1:@.*c1.*]] = internal constant { [[STRUCT_A]], i32, [4 x i8], i8, double, i32 } { [[STRUCT_A]] { i8 99, double 0.000000e+00 }, i32 0, [4 x i8] undef, i8 3, double 2.000000e+00, i32 0 }, align
+// Cheerp: The constant is packed since C is packed, so the padding is explicit
+// CHECK-DAG: [[C1:@.*c1.*]] = internal constant <{ [[STRUCT_A]], i32, [4 x i8], i8, [7 x i8], double, i32, [4 x i8] }> <{ [[STRUCT_A]] { i8 99, double 0.000000e+00 }, i32 0, [4 x i8] undef, i8 3, [7 x i8] undef, double 2.000000e+00, i32 0, [4 x i8] undef }>, align
 constexpr C c1(b1, a1);
 // CHECK-DAG: [[U1:@.*u1.*]] = internal constant [[UNION_U]] { [[STRUCT_A]] { i8 1, double 1.000000e+00 } }, align 8
 constexpr U u1(A(1, 1));
