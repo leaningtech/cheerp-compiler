@@ -33,7 +33,9 @@ _LIBCPP_BEGIN_NAMESPACE_STD
 template <class _Tp, class... _Args, class = decltype(::new(declval<void*>()) _Tp(declval<_Args>()...))>
 _LIBCPP_HIDE_FROM_ABI constexpr _Tp* construct_at(_Tp* __location, _Args&&... __args) {
   _LIBCPP_ASSERT(__location != nullptr, "null pointer given to construct_at");
-  return ::new (__location) _Tp(_VSTD::forward<_Args>(__args)...);
+  // The pointer keeps its type for the placement new check of Cheerp, only the
+  // qualifiers are removed
+  return ::new (const_cast<__remove_cv_t<_Tp>*>(__location)) _Tp(_VSTD::forward<_Args>(__args)...);
 }
 
 #endif
