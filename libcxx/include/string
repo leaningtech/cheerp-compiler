@@ -4096,8 +4096,10 @@ basic_string<_CharT, _Traits, _Allocator>::__invariants() const
 {
     if (size() > capacity())
         return false;
+#if !defined(__CHEERP__) || defined(__ASMJS__)
     if (capacity() < __min_cap - 1)
         return false;
+#endif
     if (data() == nullptr)
         return false;
     if (data()[size()] != value_type())
