@@ -331,6 +331,10 @@ bool IdenticalCodeFolding::equivalentInstruction(const llvm::Instruction* A, con
 		case Instruction::Trunc:
 		case Instruction::FPToSI:
 		case Instruction::FPToUI:
+		case Instruction::SIToFP:
+		case Instruction::UIToFP:
+		case Instruction::SExt:
+		case Instruction::ZExt:
 		case Instruction::FPTrunc:
 		case Instruction::FPExt:
 		case Instruction::FNeg:
@@ -400,7 +404,18 @@ bool IdenticalCodeFolding::equivalentInstruction(const llvm::Instruction* A, con
 			const Value * calledValue = ci->getCalledOperand();
 			const FunctionType* fTy = ci->getFunctionType();
 			if (ci->isInlineAsm())
-				return CacheAndReturn(true); // We only allow empty asm statements, so they're always the same
+			{
+				// We only allow empty asm statements, but the result of one is the input
+				// which is tied to the output: the constraints and the arguments matter
+				if (calledValue != cast<CallInst>(B)->getCalledOperand())
+					return CacheAndReturn(false);
+				for (unsigned i = 0; i < fTy->getNumParams(); i++)
+				{
+					if (!equivalentOperand(ci->getOperand(i), B->getOperand(i)))
+						return CacheAndReturn(false);
+				}
+				return CacheAndReturn(true);
+			}
 
 			if (calledFunc)
 			{
@@ -532,16 +547,6 @@ bool IdenticalCodeFolding::equivalentInstruction(const llvm::Instruction* A, con
 				equivalentOperand(siA->getFalseValue(), siB->getFalseValue()) &&
 				equivalentOperand(siA->getCondition(), siB->getCondition()));
 		}
-		case Instruction::SIToFP:
-		case Instruction::UIToFP:
-		case Instruction::SExt:
-		case Instruction::ZExt:
-		{
-			uint32_t bitsA = A->getOperand(0)->getType()->getIntegerBitWidth();
-			uint32_t bitsB = B->getOperand(0)->getType()->getIntegerBitWidth();
-			return CacheAndReturn(bitsA == bitsB &&
-				equivalentOperand(A->getOperand(0), B->getOperand(0)));
-		}
 		case Instruction::PHI:
 		{
 			const PHINode* a = cast<PHINode>(A);
@@ -575,6 +580,16 @@ bool IdenticalCodeFolding::equivalentInstruction(const llvm::Instruction* A, con
 			return CacheAndReturn(equivalentType(a->getType(), b->getType()) &&
 				equivalentOperand(A->getOperand(0), B->getOperand(0)) &&
 				equivalentOperand(A->getOperand(1), B->getOperand(1)));
+		}
+		case Instruction::ShuffleVector:
+		{
+			const ShuffleVectorInst* a = cast<ShuffleVectorInst>(A);
+			const ShuffleVectorInst* b = cast<ShuffleVectorInst>(B);
+			// The mask is not an operand
+			return CacheAndReturn(equivalentType(a->getType(), b->getType()) &&
+				equivalentOperand(A->getOperand(0), B->getOperand(0)) &&
+				equivalentOperand(A->getOperand(1), B->getOperand(1)) &&
+				a->getShuffleMask() == b->getShuffleMask());
 		}
 		case Instruction::InsertValue:
 		{

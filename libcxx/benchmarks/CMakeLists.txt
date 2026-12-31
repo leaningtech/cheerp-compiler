@@ -184,6 +184,7 @@ set(BENCHMARK_TESTS
     formatter_float.bench.cpp
     formatter_int.bench.cpp
     function.bench.cpp
+    lexicographical_compare_three_way.bench.cpp
     map.bench.cpp
     ordered_set.bench.cpp
     std_format_spec_string_unicode.bench.cpp

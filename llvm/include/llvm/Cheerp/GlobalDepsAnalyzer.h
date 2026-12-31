@@ -156,10 +156,6 @@ public:
 
 	llvm::StructType* needsDowncastArray(llvm::StructType* t) const;
 
-	// Utility function to get the name of the asm.js function table for the
-	// given function type
-	std::string getFunctionTableName(const llvm::FunctionType* ft);
-
 	// When folding identical functions, it is possible that the original
 	// function is exported while the replacement is not. This function is used
 	// to re-insert the replacement function into the exported function list.

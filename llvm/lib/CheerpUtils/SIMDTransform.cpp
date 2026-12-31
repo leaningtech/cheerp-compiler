@@ -32,6 +32,7 @@ bool SIMDTransformPass::lowerExtractOrInsert(Instruction& I)
 	Type* elementType = cast<VectorType>(vec->getType())->getElementType();
 	Value *variableOp = extract ? I.getOperand(1) : I.getOperand(2);
 	IRBuilder<> Builder(&I);
+	AllocaInst*& extractInsertAlloca = extractInsertAllocas[vec->getType()];
 	if (extractInsertAlloca == nullptr)
 	{
 		Builder.SetInsertPoint(F->getEntryBlock().getFirstNonPHI());
@@ -205,11 +206,19 @@ bool SIMDTransformPass::lowerIntrinsic(Instruction& I)
 				return false;
 			return lowerBinaryIntrinsic(ii);
 		}
+		case Intrinsic::sadd_sat:
+		case Intrinsic::ssub_sat:
+			if (!ii.getType()->isVectorTy())
+				return false;
+			return lowerSaturatingIntrinsic(ii);
 		case Intrinsic::pow:
 		case Intrinsic::copysign:
+		case Intrinsic::minnum:
+		case Intrinsic::maxnum:
 			if (!ii.getType()->isVectorTy())
 				return false;
 			return lowerBinaryIntrinsic(ii);
+		case Intrinsic::round:
 		case Intrinsic::sin:
 		case Intrinsic::cos:
 		case Intrinsic::exp:
@@ -329,35 +338,100 @@ bool SIMDTransformPass::lowerGeneralUnsupportedVectorOperation(Instruction& I)
 	return false;
 }
 
-bool SIMDTransformPass::lowerVectorBooleanBitcast(Instruction& I)
+bool SIMDTransformPass::lowerVectorToScalarBitcast(Instruction& I)
 {
-	// This function will lower a bitcast from a vector of booleans to an integer type.
+	// This function will lower a bitcast from a vector to a scalar type.
+	// The result has the bits that the vector has in memory, so the first element is in the lowest bits.
 	IRBuilder<> Builder(&I);
 	Value* srcVec = I.getOperand(0);
 	const FixedVectorType* vecType = cast<FixedVectorType>(srcVec->getType());
 	const unsigned num = vecType->getNumElements();
+	const unsigned elementBits = vecType->getScalarSizeInBits();
 	Type* destType = I.getType();
-	assert(vecType->getScalarSizeInBits() == 1);
-	assert(num == destType->getIntegerBitWidth());
+	// The elements are assembled as an integer, a floating point result is cast from it at the end
+	IntegerType* intType = Builder.getIntNTy(destType->getPrimitiveSizeInBits());
+	assert(num * elementBits == intType->getBitWidth());
 
-	// We need to extract 'num' elements from the vector first.
-	SmallVector<Value*, 16> values;
+	Value* newValue = nullptr;
 	for (unsigned i = 0; i < num; i++)
 	{
-		Value* extract = Builder.CreateExtractElement(srcVec, i);
-		values.push_back(extract);
+		Value* element = Builder.CreateExtractElement(srcVec, i);
+		if (!element->getType()->isIntegerTy())
+			element = Builder.CreateBitCast(element, Builder.getIntNTy(elementBits));
+		element = Builder.CreateZExt(element, intType);
+		if (i != 0)
+			element = Builder.CreateShl(element, i * elementBits);
+		newValue = newValue ? Builder.CreateOr(newValue, element) : element;
 	}
-
-	// Then we zero-extend each element to the right size, bitshift them and OR them together.
-	Value* newValue = Builder.CreateZExt(values[num - 1], destType);
-	for (unsigned i = 1; i < num; i++)
-	{
-		Value* currentValue = Builder.CreateZExt(values[num - 1 - i], destType);
-		Value* bitshift = Builder.CreateShl(currentValue, i);
-		newValue = Builder.CreateOr(newValue, bitshift);
-	}
+	if (destType != intType)
+		newValue = Builder.CreateBitCast(newValue, destType);
 	// Replace the uses of the bitcast with the newly created value.
 	I.replaceAllUsesWith(newValue);
+	deleteList.push_back(&I);
+	return false;
+}
+
+bool SIMDTransformPass::lowerSaturatingIntrinsic(IntrinsicInst& I)
+{
+	// The unsigned ones are expanded later with a comparison and a select, which is fine
+	// for vectors too. We expand the signed ones here, with operations on the whole vector.
+	// NOTE: Wasm SIMD has saturating opcodes for 8-bit and 16-bit lanes, the writer does not use them
+	const bool isAdd = I.getIntrinsicID() == Intrinsic::sadd_sat;
+	const unsigned width = I.getType()->getScalarSizeInBits();
+	IRBuilder<> Builder(&I);
+	Value* a = I.getOperand(0);
+	Value* b = I.getOperand(1);
+	Value* zero = Constant::getNullValue(I.getType());
+	Value* signedMin = ConstantInt::get(I.getType(), APInt::getSignedMinValue(width));
+	Value* signedMax = ConstantInt::get(I.getType(), APInt::getSignedMaxValue(width));
+	Value* res = isAdd ? Builder.CreateAdd(a, b) : Builder.CreateSub(a, b);
+	// An addition overflows if both operands have the sign that the result does not have.
+	// A subtraction overflows if the operands have different signs, and the result
+	// does not have the sign of the first.
+	Value* overflow = isAdd ?
+		Builder.CreateAnd(Builder.CreateXor(a, res), Builder.CreateXor(b, res)) :
+		Builder.CreateAnd(Builder.CreateXor(a, b), Builder.CreateXor(a, res));
+	overflow = Builder.CreateICmpSLT(overflow, zero);
+	Value* saturated = Builder.CreateSelect(Builder.CreateICmpSLT(a, zero), signedMin, signedMax);
+	Value* newValue = Builder.CreateSelect(overflow, saturated, res);
+	I.replaceAllUsesWith(newValue);
+	deleteList.push_back(&I);
+	return false;
+}
+
+bool SIMDTransformPass::needsCastLowering(const CastInst& I)
+{
+	// Wasm SIMD converts between floating point and 32-bit integers only, the writer
+	// extends and truncates narrower integers around the conversion
+	if (!I.getType()->isVectorTy())
+		return false;
+	switch (I.getOpcode())
+	{
+		case Instruction::FPToSI:
+		case Instruction::FPToUI:
+			return I.getType()->getScalarSizeInBits() > 32;
+		case Instruction::SIToFP:
+		case Instruction::UIToFP:
+			return I.getOperand(0)->getType()->getScalarSizeInBits() > 32;
+		default:
+			return false;
+	}
+}
+
+bool SIMDTransformPass::lowerCast(CastInst& I)
+{
+	// Extract every element, convert it on its own, and insert it into a result vector
+	const FixedVectorType* vecType = cast<FixedVectorType>(I.getType());
+	const unsigned amount = vecType->getNumElements();
+	IRBuilder<> Builder(&I);
+	Value* newVector = UndefValue::get(I.getType());
+	for (unsigned i = 0; i < amount; i++)
+	{
+		Value* extract = Builder.CreateExtractElement(I.getOperand(0), i);
+		Value* converted = Builder.CreateCast(I.getOpcode(), extract, vecType->getElementType());
+		newVector = Builder.CreateInsertElement(newVector, converted, i);
+	}
+	I.replaceAllUsesWith(newVector);
 	deleteList.push_back(&I);
 	return false;
 }
@@ -370,7 +444,7 @@ bool SIMDTransformPass::isVariableExtractOrInsert(Instruction& I)
 
 PreservedAnalyses SIMDTransformPass::run(Function& F, FunctionAnalysisManager& FAM)
 {
-	extractInsertAlloca = nullptr;
+	extractInsertAllocas.clear();
 	deleteList.clear();
 	bool needToBreak = false;
 	for (auto it = F.begin(); it != F.end(); it++)
@@ -393,9 +467,15 @@ PreservedAnalyses SIMDTransformPass::run(Function& F, FunctionAnalysisManager& F
 					I.getOpcode() == Instruction::URem || I.getOpcode() == Instruction::SRem)
 					&& I.getType()->isVectorTy())
 				needToBreak = lowerGeneralUnsupportedVectorOperation(I);
+			// There is no multiplication of 8-bit lanes in Wasm SIMD
+			else if (I.getOpcode() == Instruction::Mul && I.getType()->isVectorTy() &&
+					I.getType()->getScalarSizeInBits() == 8)
+				needToBreak = lowerGeneralUnsupportedVectorOperation(I);
+			else if (isa<CastInst>(I) && needsCastLowering(cast<CastInst>(I)))
+				needToBreak = lowerCast(cast<CastInst>(I));
 			else if (isa<BitCastInst>(I) && I.getOperand(0)->getType()->isVectorTy()
 					&& !I.getType()->isVectorTy())
-				needToBreak = lowerVectorBooleanBitcast(I);
+				needToBreak = lowerVectorToScalarBitcast(I);
 			if (needToBreak)
 				break ;
 		}

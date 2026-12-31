@@ -209,6 +209,12 @@ public:
   const DeclContext *IgnoreLinkageSpecDecls(const DeclContext *DC);
 
   /// @}
+
+private:
+  void mangleCheerpThunkClasses(const CXXRecordDecl *Overrider,
+                                const CXXRecordDecl *This,
+                                const CXXRecordDecl *VirtualBase,
+                                raw_ostream &Out);
 };
 
 /// Manage the mangling of a single name.
@@ -4279,6 +4285,7 @@ recurse:
   case Expr::OMPArrayShapingExprClass:
   case Expr::OMPIteratorExprClass:
   case Expr::CXXInheritedCtorInitExprClass:
+  case Expr::CXXParenListInitExprClass:
     llvm_unreachable("unexpected statement kind");
 
   case Expr::ConstantExprClass:
@@ -6383,6 +6390,28 @@ void ItaniumMangleContextImpl::mangleType(QualType Ty, raw_ostream &Out) {
   Mangler.mangleType(Ty);
 }
 
+// CHEERP: The offsets do not identify a thunk on our targets. Its body also
+// depends on the class of `this`, which gives the type of the parameter, and
+// on the virtual base whose vtable holds the vcall offset. A method which
+// overrides the one of two virtual bases would otherwise get a single name for
+// two different thunks, so we append both classes to the name.
+void ItaniumMangleContextImpl::mangleCheerpThunkClasses(
+    const CXXRecordDecl *Overrider, const CXXRecordDecl *This,
+    const CXXRecordDecl *VirtualBase, raw_ostream &Out) {
+  if (getASTContext().getTargetInfo().isByteAddressable())
+    return;
+  // A member pointer thunk takes the class of the method itself
+  if (!This || This == Overrider)
+    return;
+  Out << '.';
+  mangleType(getASTContext().getRecordType(This), Out);
+  // Only a thunk with a virtual adjustment of `this` has a virtual base
+  if (VirtualBase) {
+    Out << '.';
+    mangleType(getASTContext().getRecordType(VirtualBase), Out);
+  }
+}
+
 void ItaniumMangleContextImpl::mangleThunk(const CXXMethodDecl *MD,
                                            const ThunkInfo &Thunk,
                                            raw_ostream &Out) {
@@ -6410,6 +6439,10 @@ void ItaniumMangleContextImpl::mangleThunk(const CXXMethodDecl *MD,
                              Thunk.Return.Virtual.Itanium.VBaseOffsetOffset);
 
   Mangler.mangleFunctionEncoding(MD);
+
+  mangleCheerpThunkClasses(MD->getParent(),
+                           Thunk.Method ? Thunk.Method->getParent() : nullptr,
+                           Thunk.This.Virtual.Itanium.VirtualBase, Out);
 }
 
 void ItaniumMangleContextImpl::mangleCXXDtorThunk(
@@ -6425,6 +6458,9 @@ void ItaniumMangleContextImpl::mangleCXXDtorThunk(
                            ThisAdjustment.Virtual.Itanium.VCallOffsetOffset);
 
   Mangler.mangleFunctionEncoding(GlobalDecl(DD, Type));
+
+  mangleCheerpThunkClasses(DD->getParent(), ThisAdjustment.AdjustmentSource,
+                           ThisAdjustment.Virtual.Itanium.VirtualBase, Out);
 }
 
 /// Returns the mangled name for a guard variable for the passed in VarDecl.

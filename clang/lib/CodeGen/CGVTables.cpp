@@ -410,6 +410,16 @@ void CodeGenFunction::EmitCallAndReturnForThunk(llvm::FunctionCallee Callee,
   else if (llvm::CallInst* Call = dyn_cast<llvm::CallInst>(CallOrInvoke))
     Call->setTailCallKind(llvm::CallInst::TCK_Tail);
 
+  // CHEERP: The thunk has the signature of the overridden method. With a
+  // covariant return type the callee returns a pointer to a derived class, and
+  // there is no return adjustment when the base is at offset zero. The pointer
+  // is the same then, but it still needs the type which the thunk returns.
+  if (!getTarget().isByteAddressable() &&
+      ResultType->hasPointerRepresentation() &&
+      RV.getScalarVal()->getType() != ReturnValue.getElementType())
+    RV = RValue::get(Builder.CreateBitCast(RV.getScalarVal(),
+                                           ReturnValue.getElementType()));
+
   // Emit return.
   if (!ResultType->isVoidType() && Slot.isNull())
     CGM.getCXXABI().EmitReturnFromThunk(*this, RV, ResultType);
@@ -583,39 +593,10 @@ llvm::Constant *CodeGenVTables::maybeEmitThunk(GlobalDecl GD,
 
   // If the type of the underlying GlobalValue is wrong, we'll have to replace
   // it. It should be a declaration.
-  // CHEERP: If there are virtual bases it is possible that the type of `this` mismatches
-  // between the existing and new think, but one is directbase of the other.
-  // We keep the thunk with the most basic `this` type
-
-  bool NewIsDirectBase = false;
-  bool CurrentIsDirectBase = false;
-  if (!CGM.getTarget().isByteAddressable()) {
-    // Get the `this` type. It can be the first or second parameter (if there is a
-    // struct return pointer)
-    llvm::StructType* CurrentThisStructTy = cast<llvm::StructType>(CurrentThisTy);
-    llvm::StructType* NewThisTy = cast<llvm::StructType>(ThunkFn->getParamAttribute(thisIndex, llvm::Attribute::ElementType).getValueAsType());
-    // Check if one of the types is directbase of the other (check all the directbase hierarchy)
-    if (NewThisTy && CurrentThisStructTy && NewThisTy != CurrentThisStructTy) {
-      for (llvm::StructType* I = NewThisTy; I != nullptr; I = I->getDirectBase()) {
-        if (I == CurrentThisTy) {
-          NewIsDirectBase = true;
-          break;
-        }
-      }
-      for (llvm::StructType* I = CurrentThisStructTy; I != nullptr; I = I->getDirectBase()) {
-        if (I == NewThisTy) {
-          CurrentIsDirectBase = true;
-          break;
-        }
-      }
-    }
-  }
-
-  if (ThunkFn->getFunctionType() != ThunkFnTy && !NewIsDirectBase) {
+  if (ThunkFn->getFunctionType() != ThunkFnTy) {
     llvm::GlobalValue *OldThunkFn = ThunkFn;
     // If the types mismatch then we have to rewrite the definition.
-    assert((OldThunkFn->isDeclaration() || CurrentIsDirectBase) &&
-           "Shouldn't replace non-declaration");
+    assert(OldThunkFn->isDeclaration() && "Shouldn't replace non-declaration");
 
     // Remove the name from the old thunk function and get a new thunk.
     OldThunkFn->setName(StringRef());

@@ -37,7 +37,7 @@ using namespace std;
 //#define WASM_DUMP_METHOD_DATA 1
 //#define STRESS_DEFERRED 1
 
-static uint32_t COMPILE_METHOD_LIMIT = 100000;
+static uint32_t COMPILE_METHOD_LIMIT = 1000000;
 
 static inline void encodeF32(float f, WasmBuffer& stream)
 {
@@ -685,91 +685,37 @@ void CheerpWasmWriter::encodeConstantDataVector(WasmBuffer& code, const llvm::Co
 
 void CheerpWasmWriter::encodeConstantVector(WasmBuffer& code, const llvm::ConstantVector* cv)
 {
-	// Loop over each element, encode it into the bytes array, then write the bytes array
+	// A vector with fewer than 128 bits keeps each element in the low bits of a lane of 128 / N bits
 	const FixedVectorType* vecType = cv->getType();
 	const unsigned num = vecType->getNumElements();
+	const unsigned laneBytes = 16 / num;
+	const unsigned elementBits = targetData.getTypeSizeInBits(vecType->getElementType());
 	char bytes[16];
 	memset(bytes, 0, 16);
-	int offset = 0;
-	Constant* element;
-	Type* type;
 	for (unsigned i = 0; i < num; i++)
 	{
-		element = cv->getAggregateElement(i);
-		if (ConstantInt* ci = dyn_cast<ConstantInt>(element))
+		const Constant* element = cv->getAggregateElement(i);
+		uint64_t bits = 0;
+		if (const ConstantInt* ci = dyn_cast<ConstantInt>(element))
 		{
-			int width = ci->getBitWidth();
-			// If it's a boolean, calculate the correct size by the number of elements.
-			if (width == 1)
-				width = 128 / vecType->getNumElements();
-			if (width == 8)
-				bytes[offset] = ci->getZExtValue();
-			else if (width == 16)
-				support::endian::write16le(bytes + offset, ci->getZExtValue());
-			else if (width == 32)
-				support::endian::write32le(bytes + offset, ci->getZExtValue());
-			else if (width == 64)
-				support::endian::write64le(bytes + offset, ci->getZExtValue());
-			offset += width / 8;
-		}
-		else if (ConstantFP* cf = dyn_cast<ConstantFP>(element))
-		{
-			if (cf->getType()->isDoubleTy())
-			{
-				support::endian::write64le(bytes + offset, cf->getValueAPF().convertToDouble());
-				offset += 8;
-			}
+			// A boolean is true when the whole lane is set
+			if (elementBits == 1)
+				bits = ci->isZero() ? 0 : ~0ull;
 			else
-			{
-				assert(cf->getType()->isFloatTy());
-				support::endian::write32le(bytes + offset, cf->getValueAPF().convertToFloat());
-				offset += 4;
-			}
+				bits = ci->getZExtValue();
 		}
-		else if (isa<ConstantPointerNull>(element))
-		{
-			support::endian::write32le(bytes + offset, 0);
-			offset += 4;
-		}
-		else if (UndefValue* uv = dyn_cast<UndefValue>(element))
-		{
-			type = uv->getType();
-			if (type->isIntegerTy(32) || type->isFloatTy() || type->isPointerTy())
-			{
-				support::endian::write32le(bytes + offset, 0);
-				offset += 4;
-			}
-			else if (type->isIntegerTy(64) || type->isDoubleTy())
-			{
-				support::endian::write64le(bytes + offset, 0);
-				offset += 8;
-			}
-			else if (type->isIntegerTy(16))
-			{
-				support::endian::write16le(bytes + offset, 0);
-				offset += 2;
-			}
-			else if (type->isIntegerTy(8))
-			{
-				bytes[offset] = 0;
-				offset++;
-			}
-			else
-				llvm::report_fatal_error("Unimplemented type for UndefValue");
-		}
-		else if (GlobalVariable* gv = dyn_cast<GlobalVariable>(element))
-		{
-			uint32_t address = linearHelper.getGlobalVariableAddress(gv);
-			support::endian::write32le(bytes + offset, address);
-			offset += 4;
-		}
-		else if (Function* f = dyn_cast<Function>(element))
+		else if (const ConstantFP* cf = dyn_cast<ConstantFP>(element))
+			bits = cf->getValueAPF().bitcastToAPInt().getZExtValue();
+		else if (isa<ConstantPointerNull>(element) || isa<UndefValue>(element))
+			bits = 0;
+		else if (const GlobalVariable* gv = dyn_cast<GlobalVariable>(element))
+			bits = linearHelper.getGlobalVariableAddress(gv);
+		else if (const Function* f = dyn_cast<Function>(element))
 		{
 			if (linearHelper.functionHasAddress(f))
 			{
-				uint32_t addr = linearHelper.getFunctionAddress(f);
-				assert(addr && "function address is zero (aka nullptr conflict)");
-				encodeInst(WasmS32Opcode::I32_CONST, addr, code);
+				bits = linearHelper.getFunctionAddress(f);
+				assert(bits && "function address is zero (aka nullptr conflict)");
 			}
 			else
 			{
@@ -777,12 +723,13 @@ void CheerpWasmWriter::encodeConstantVector(WasmBuffer& code, const llvm::Consta
 				// TODO: This improve the robustness of the compiler, but it might generate unexpected behavor
 				//       if the address is ever explicitly compared to 0
 				assert(f->empty());
-				encodeInst(WasmS32Opcode::I32_CONST, 0, code);
 			}
-			offset += 4;
 		}
 		else
 			llvm::report_fatal_error("Unimplemented type for encodeConstantVector");
+		const unsigned elementBytes = elementBits == 1 ? laneBytes : elementBits / 8;
+		for (unsigned j = 0; j < elementBytes; j++)
+			bytes[i * laneBytes + j] = bits >> (j * 8);
 	}
 	code << static_cast<char>(WasmOpcode::SIMD);
 	encodeULEB128(static_cast<uint64_t>(WasmSIMDOpcode::V128_CONST), code);
@@ -804,18 +751,21 @@ void CheerpWasmWriter::encodeExtractLane(WasmBuffer& code, const llvm::ExtractEl
 		index *= scaleFactor;
 	}
 	compileOperand(code, eei.getVectorOperand());
-	if (elementType->isIntegerTy(32) || elementType->isPointerTy() || (elementType->isIntegerTy(1) && num == 4))
-		encodeInst(WasmSIMDU32Opcode::I32x4_EXTRACT_LANE, index, code);
-	else if (elementType->isIntegerTy(64) || (elementType->isIntegerTy(1) && num == 2))
+	if (elementType->isIntegerTy(1))
 	{
-		encodeInst(WasmSIMDU32Opcode::I64x2_EXTRACT_LANE, index, code);
-		// If the vector holds booleans, resize to i32.
-		if (elementType->isIntegerTy(1))
-			encodeInst(WasmOpcode::I32_WRAP_I64, code);
+		// A comparison sets the bits of the elements which it compares, the rest of
+		// the lane is not defined. The low byte of the lane is always valid.
+		encodeInst(WasmSIMDU32Opcode::I8x16_EXTRACT_LANE_U, index * (16 / num), code);
+		encodeInst(WasmS32Opcode::I32_CONST, 1, code);
+		encodeInst(WasmOpcode::I32_AND, code);
 	}
-	else if (elementType->isIntegerTy(16) || (elementType->isIntegerTy(1) && num == 8))
+	else if (elementType->isIntegerTy(32) || elementType->isPointerTy())
+		encodeInst(WasmSIMDU32Opcode::I32x4_EXTRACT_LANE, index, code);
+	else if (elementType->isIntegerTy(64))
+		encodeInst(WasmSIMDU32Opcode::I64x2_EXTRACT_LANE, index, code);
+	else if (elementType->isIntegerTy(16))
 		encodeInst(WasmSIMDU32Opcode::I16x8_EXTRACT_LANE_U, index, code);
-	else if (elementType->isIntegerTy(8) || (elementType->isIntegerTy(1) && num == 16))
+	else if (elementType->isIntegerTy(8))
 		encodeInst(WasmSIMDU32Opcode::I8x16_EXTRACT_LANE_U, index, code);
 	else if (elementType->isFloatTy())
 		encodeInst(WasmSIMDU32Opcode::F32x4_EXTRACT_LANE, index, code);
@@ -861,29 +811,152 @@ void CheerpWasmWriter::encodeReplaceLane(WasmBuffer& code, const llvm::InsertEle
 		llvm::report_fatal_error("unhandled type for insert element");
 }
 
-void CheerpWasmWriter::encodeVectorTruncation(WasmBuffer& code, const llvm::Instruction& I)
+void CheerpWasmWriter::encodeVectorElementMask(WasmBuffer& code, unsigned numElements, unsigned elementWidth)
 {
-	// We zero out the now unused lanes.
-	const CastInst& ci = cast<CastInst>(I);
-	const FixedVectorType* destVecType = cast<FixedVectorType>(ci.getDestTy());
-	const unsigned amount = destVecType->getNumElements();
-	const unsigned elementWidth = destVecType->getScalarSizeInBits();
-	const unsigned fakeWidth = 128 / amount;
+	// A vector with fewer than 128 bits keeps each element in the low bits of a
+	// lane of 128 / numElements bits. The rest of the lane is not defined, like
+	// the high part of the local of a small integer. This clears the bits of
+	// each lane above elementWidth, for the users which read more than the element.
+	const unsigned laneWidth = 128 / numElements;
+	if (elementWidth >= laneWidth)
+		return;
 	// We need to create a vector to function as a mask. This will be a vector with 16 bytes.
 	unsigned currentWidth = 0;
 	SmallVector<uint8_t, 16> mask;
 	for (unsigned i = 0; i < 16; i++)
 	{
-		if (currentWidth < elementWidth)
-			mask.push_back(-1);
-		else
-			mask.push_back(0);
-		currentWidth = (currentWidth + 8) % fakeWidth;
+		// The elements take whole bytes, except for a boolean which keeps the low bit
+		uint8_t maskByte = 0;
+		if (elementWidth == 1)
+			maskByte = currentWidth == 0 ? 0x01 : 0;
+		else if (currentWidth < elementWidth)
+			maskByte = 0xff;
+		mask.push_back(maskByte);
+		currentWidth = (currentWidth + 8) % laneWidth;
 	}
 	Value* maskVector = ConstantDataVector::get(module.getContext(), mask);
 	const ConstantDataVector* cdv = cast<ConstantDataVector>(maskVector);
 	encodeConstantDataVector(code, cdv);
 	encodeInst(WasmSIMDOpcode::V128_AND, code);
+}
+
+void CheerpWasmWriter::encodeVectorSignExtension(WasmBuffer& code, unsigned laneWidth, unsigned elementWidth)
+{
+	// Sign extend the low elementWidth bits of every lane of laneWidth bits. These are
+	// the lanes of the shifts, they can be narrower than the lanes of the vector.
+	if (elementWidth >= laneWidth)
+		return;
+	WasmSIMDOpcode shl, shr;
+	if (laneWidth == 8)
+	{
+		shl = WasmSIMDOpcode::I8x16_SHL;
+		shr = WasmSIMDOpcode::I8x16_SHR_S;
+	}
+	else if (laneWidth == 16)
+	{
+		shl = WasmSIMDOpcode::I16x8_SHL;
+		shr = WasmSIMDOpcode::I16x8_SHR_S;
+	}
+	else if (laneWidth == 32)
+	{
+		shl = WasmSIMDOpcode::I32x4_SHL;
+		shr = WasmSIMDOpcode::I32x4_SHR_S;
+	}
+	else
+	{
+		assert(laneWidth == 64);
+		shl = WasmSIMDOpcode::I64x2_SHL;
+		shr = WasmSIMDOpcode::I64x2_SHR_S;
+	}
+	encodeInst(WasmS32Opcode::I32_CONST, laneWidth - elementWidth, code);
+	encodeInst(shl, code);
+	encodeInst(WasmS32Opcode::I32_CONST, laneWidth - elementWidth, code);
+	encodeInst(shr, code);
+}
+
+void CheerpWasmWriter::encodeVectorBooleanExtension(WasmBuffer& code, const llvm::Value* boolVector, unsigned neededWidth)
+{
+	// A comparison only sets the bits of the elements that it compares. This makes
+	// sure that the low neededWidth bits of every lane are set for true.
+	if (const CmpInst* ci = dyn_cast<CmpInst>(boolVector))
+	{
+		Type* elementType = cast<FixedVectorType>(ci->getOperand(0)->getType())->getElementType();
+		const unsigned comparedWidth = targetData.getTypeSizeInBits(elementType);
+		if (comparedWidth >= neededWidth)
+			return;
+	}
+	// No element is narrower than 8 bits, so the low byte of the lane is always valid
+	encodeVectorSignExtension(code, neededWidth, 8);
+}
+
+void CheerpWasmWriter::encodeVectorBitCast(WasmBuffer& code, const llvm::FixedVectorType* srcType, const llvm::FixedVectorType* destType)
+{
+	// With the same number of elements the lanes are the same. With 128 bits
+	// every lane is full, and the cast is free as well.
+	if (srcType->getNumElements() == destType->getNumElements())
+		return;
+	if (getVectorBitwidth(srcType) == 128)
+		return;
+	// Otherwise the elements sit in lanes of a different size: we pack the bits
+	// of the source in the low part of the vector, as for a store, then spread
+	// them over the lanes of the destination, as for a load.
+	encodeStoringShuffle(code, srcType);
+	encodeLoadingShuffle(code, destType);
+}
+
+void CheerpWasmWriter::encodeVectorIntToFP(WasmBuffer& code, const llvm::CastInst& ci, bool isSigned)
+{
+	const FixedVectorType* srcType = cast<FixedVectorType>(ci.getSrcTy());
+	const FixedVectorType* destType = cast<FixedVectorType>(ci.getDestTy());
+	const unsigned srcWidth = srcType->getScalarSizeInBits();
+	// Wasm only converts from 32-bit lanes, SIMDTransform expands the conversions from 64-bit integers
+	if (srcWidth > 32)
+	{
+		llvm::errs() << ci << "\n";
+		llvm::report_fatal_error("Instruction not supported");
+	}
+	// The elements are in the low bits of 32-bit or 64-bit lanes, and the conversion
+	// reads 32-bit lanes: extend the elements to that size.
+	if (isSigned)
+		encodeVectorSignExtension(code, 32, srcWidth);
+	else if (srcWidth < 32)
+		encodeVectorElementMask(code, 4, srcWidth);
+	if (destType->getElementType()->isFloatTy())
+	{
+		encodeInst(isSigned ? WasmSIMDOpcode::F32x4_CONVERT_I32x4_S : WasmSIMDOpcode::F32x4_CONVERT_I32x4_U, code);
+	}
+	else
+	{
+		assert(destType->getElementType()->isDoubleTy());
+		// The conversion takes the two low 32-bit lanes, our elements are in 64-bit lanes
+		encodeStoringShuffle(code, FixedVectorType::get(Type::getInt32Ty(module.getContext()), 2));
+		encodeInst(isSigned ? WasmSIMDOpcode::F64x2_CONVERT_LOW_I32x4_S : WasmSIMDOpcode::F64x2_CONVERT_LOW_I32x4_U, code);
+	}
+}
+
+void CheerpWasmWriter::encodeVectorFPToInt(WasmBuffer& code, const llvm::CastInst& ci, bool isSigned)
+{
+	const FixedVectorType* srcType = cast<FixedVectorType>(ci.getSrcTy());
+	const FixedVectorType* destType = cast<FixedVectorType>(ci.getDestTy());
+	const unsigned destWidth = destType->getScalarSizeInBits();
+	// Wasm only converts to 32-bit lanes, SIMDTransform expands the conversions to 64-bit integers
+	if (destWidth > 32)
+	{
+		llvm::errs() << ci << "\n";
+		llvm::report_fatal_error("Instruction not supported");
+	}
+	// NOTE: These saturate where the scalar opcodes trap. An out of range value is undefined in LLVM.
+	if (srcType->getElementType()->isFloatTy())
+	{
+		encodeInst(isSigned ? WasmSIMDOpcode::I32x4_TRUNC_SAT_F32x4_S : WasmSIMDOpcode::I32x4_TRUNC_SAT_F32x4_U, code);
+	}
+	else
+	{
+		assert(srcType->getElementType()->isDoubleTy());
+		encodeInst(isSigned ? WasmSIMDOpcode::I32x4_TRUNC_SAT_F64x2_S_ZERO : WasmSIMDOpcode::I32x4_TRUNC_SAT_F64x2_U_ZERO, code);
+		// The results are in the two low 32-bit lanes, move them to the 64-bit lanes
+		encodeLoadingShuffle(code, FixedVectorType::get(Type::getInt32Ty(module.getContext()), 2));
+	}
 }
 
 void CheerpWasmWriter::encodeLoadingShuffle(WasmBuffer& code, const llvm::FixedVectorType* vecType)
@@ -1740,13 +1813,10 @@ void CheerpWasmWriter::compileAggregateElem(WasmBuffer& code, const llvm::Value*
 	{
 		compileGetLocal(code, I, elemIdx);
 	}
-	else if(auto* U = dyn_cast<UndefValue>(v))
+	else if(auto* C = dyn_cast<Constant>(v))
 	{
-		compileOperand(code, U->getAggregateElement(elemIdx));
-	}
-	else if(auto* C = dyn_cast<ConstantStruct>(v))
-	{
-		compileConstant(code, C->getAggregateElement(elemIdx), false);
+		// This covers ConstantStruct, ConstantAggregateZero and undef
+		compileOperand(code, C->getAggregateElement(elemIdx));
 	}
 	else
 	{
@@ -1879,9 +1949,25 @@ void CheerpWasmWriter::compileICmp(const Value* op0, const Value* op1, const Cmp
 	}
 	else if (op0->getType()->isVectorTy())
 	{
+		// Wasm SIMD has no unsigned comparison of 64-bit lanes. Flipping the sign bit of
+		// both operands moves the unsigned range onto the signed one and keeps the order,
+		// so we can use the signed comparison.
+		const bool flipSignBit = CmpInst::isUnsigned(p) && op0->getType()->getScalarSizeInBits() == 64;
+		auto encodeSignBitFlip = [&]()
+		{
+			code << static_cast<char>(WasmOpcode::SIMD);
+			encodeULEB128(static_cast<uint64_t>(WasmSIMDOpcode::V128_CONST), code);
+			for (int i = 0; i < 16; i++)
+				code << static_cast<char>(i % 8 == 7 ? 0x80 : 0);
+			encodeInst(WasmSIMDOpcode::V128_XOR, code);
+		};
 		compileOperand(code, op0);
+		if (flipSignBit)
+			encodeSignBitFlip();
 		compileOperand(code, op1);
-		encodePredicate(op0->getType(), p, code);
+		if (flipSignBit)
+			encodeSignBitFlip();
+		encodePredicate(op0->getType(), flipSignBit ? ICmpInst::getSignedPredicate(p) : p, code);
 		return ;
 	}
 	else if(CmpInst::isSigned(p))
@@ -2365,15 +2451,10 @@ bool CheerpWasmWriter::compileInlineInstruction(WasmBuffer& code, const Instruct
 				const FixedVectorType* destVecTy = cast<FixedVectorType>(bci.getDestTy());
 				if (bci.getSrcTy()->isVectorTy())
 				{
-					// If we're casting from a vector to a vector, if the number of
-					// elements are the same, we don't need to do anything.
 					const FixedVectorType* srcVecTy = cast<FixedVectorType>(bci.getSrcTy());
-					if (srcVecTy->getNumElements() == destVecTy->getNumElements())
-					{
-						compileOperand(code, I.getOperand(0));
-						break;
-					}
-					assert(false && "Bitcasting between different vector formats not supported yet");
+					compileOperand(code, I.getOperand(0));
+					encodeVectorBitCast(code, srcVecTy, destVecTy);
+					break;
 				}
 
 				// If this is a bitcast from a non-pointer value to a vector, we have to encode it
@@ -2462,21 +2543,25 @@ bool CheerpWasmWriter::compileInlineInstruction(WasmBuffer& code, const Instruct
 				const InlineAsm* ia = cast<InlineAsm>(calledValue);
 				if (!ia->getAsmString().empty())
 					llvm::report_fatal_error("Cheerp: Only empty inline asm statements are supported in wasm output");
-				// Empty inline asm statements are only used as compiler barriers, keep
-				// their arguments alive and render the statement itself as a nop.
-				for (auto op = ci.op_begin(); op != ci.op_begin() + fTy->getNumParams(); ++op)
+				// Empty inline asm statements are only used as compiler barriers. Their
+				// operands are never inlined, so they are computed before the statement
+				// and there is nothing to render for the statement itself.
+				if (ci.getType()->isVoidTy())
+					return true;
+				// An output which is tied to an input ("+r" in the source) gives back
+				// the value of that input, since an empty statement does not change it.
+				// With a single output the arguments are the inputs, in the order of the
+				// constraints. With more than one the result is a struct, and no barrier
+				// we have seen is written that way.
+				const InlineAsm::ConstraintInfoVector constraints = ia->ParseConstraints();
+				if (!ci.getType()->isStructTy() && constraints[0].hasMatchingInput())
+					compileOperand(code, ci.getOperand(constraints[0].MatchingInput - 1));
+				else
 				{
-					compileOperand(code, op->get());
-					if (!op->get()->getType()->isVoidTy())
-						encodeInst(WasmOpcode::DROP, code);
-				}
-				if (!ci.getType()->isVoidTy())
-				{
-					// The result of an empty asm statement is undefined, leave a placeholder
+					// The result is undefined with no tied input, leave a placeholder
 					compileTypedZero(code, ci.getType());
-					return false;
 				}
-				return true;
+				return false;
 			}
 
 			// NOTE: If 'useTailCall' the code _must_ use return_call or insert a return
@@ -3235,6 +3320,11 @@ bool CheerpWasmWriter::compileInlineInstruction(WasmBuffer& code, const Instruct
 						//Handled below inside if (isWasmIntrinsic(calledFunction))
 						break;
 					}
+					case Intrinsic::roundeven:
+					{
+						// Only vectors get here, they are handled below
+						break;
+					}
 					case Intrinsic::cos:
 					case Intrinsic::exp:
 					case Intrinsic::log:
@@ -3391,6 +3481,46 @@ bool CheerpWasmWriter::compileInlineInstruction(WasmBuffer& code, const Instruct
 							encodeInst(WasmSIMDOpcode::F32x4_SQRT, code);
 						else
 							encodeInst(WasmSIMDOpcode::F64x2_SQRT, code);
+						return false;
+					}
+					else if (id == Intrinsic::ceil)
+					{
+						Type* et = cast<FixedVectorType>(ci.getOperand(0)->getType())->getElementType();
+						assert(et->isFloatTy() || et->isDoubleTy());
+						if (et->isFloatTy())
+							encodeInst(WasmSIMDOpcode::F32x4_CEIL, code);
+						else
+							encodeInst(WasmSIMDOpcode::F64x2_CEIL, code);
+						return false;
+					}
+					else if (id == Intrinsic::floor)
+					{
+						Type* et = cast<FixedVectorType>(ci.getOperand(0)->getType())->getElementType();
+						assert(et->isFloatTy() || et->isDoubleTy());
+						if (et->isFloatTy())
+							encodeInst(WasmSIMDOpcode::F32x4_FLOOR, code);
+						else
+							encodeInst(WasmSIMDOpcode::F64x2_FLOOR, code);
+						return false;
+					}
+					else if (id == Intrinsic::trunc)
+					{
+						Type* et = cast<FixedVectorType>(ci.getOperand(0)->getType())->getElementType();
+						assert(et->isFloatTy() || et->isDoubleTy());
+						if (et->isFloatTy())
+							encodeInst(WasmSIMDOpcode::F32x4_TRUNC, code);
+						else
+							encodeInst(WasmSIMDOpcode::F64x2_TRUNC, code);
+						return false;
+					}
+					else if (id == Intrinsic::roundeven)
+					{
+						Type* et = cast<FixedVectorType>(ci.getOperand(0)->getType())->getElementType();
+						assert(et->isFloatTy() || et->isDoubleTy());
+						if (et->isFloatTy())
+							encodeInst(WasmSIMDOpcode::F32x4_NEAREST, code);
+						else
+							encodeInst(WasmSIMDOpcode::F64x2_NEAREST, code);
 						return false;
 					}
 				}
@@ -3567,8 +3697,15 @@ bool CheerpWasmWriter::compileInlineInstruction(WasmBuffer& code, const Instruct
 			compileOperand(code, I.getOperand(0));
 			if (I.getOperand(0)->getType()->isIntegerTy(64))
 				encodeInst(WasmOpcode::I32_WRAP_I64, code);
-			else if (I.getOperand(0)->getType()->isVectorTy())
-				encodeVectorTruncation(code, I);
+			else if (const FixedVectorType* srcVecType = dyn_cast<FixedVectorType>(I.getOperand(0)->getType()))
+			{
+				// The source and the destination use the same lanes, and the part of the
+				// lane above the element is not defined: there is nothing to do.
+				// A vector of booleans has all the bits of the element set for true, like
+				// the result of a comparison, so we extend the low bit to the element.
+				if (I.getType()->getScalarSizeInBits() == 1)
+					encodeVectorSignExtension(code, srcVecType->getScalarSizeInBits(), 1);
+			}
 			break;
 		}
 		case Instruction::Ret:
@@ -3605,7 +3742,11 @@ bool CheerpWasmWriter::compileInlineInstruction(WasmBuffer& code, const Instruct
 				}
 				compileCondition(code, si.getCondition(), /*booleanInvert*/false);
 				if (si.getCondition()->getType()->isVectorTy())
+				{
+					Type* elementType = cast<FixedVectorType>(Ty)->getElementType();
+					encodeVectorBooleanExtension(code, si.getCondition(), targetData.getTypeSizeInBits(elementType));
 					encodeInst(WasmSIMDOpcode::V128_BITSELECT, code);
+				}
 				else
 					encodeInst(WasmOpcode::SELECT, code);
 			}
@@ -3615,7 +3756,19 @@ bool CheerpWasmWriter::compileInlineInstruction(WasmBuffer& code, const Instruct
 		{
 			const Value* op = I.getOperand(0);
 			compileOperand(code, op);
-			if(!I.getOperand(0)->getType()->isVectorTy() && !isSignedLoad(op))
+			if (const FixedVectorType* destVecType = dyn_cast<FixedVectorType>(I.getType()))
+			{
+				// The element is in the low bits of its lane. The shifts work on lanes
+				// as wide as the destination element, the rest is not defined anyway.
+				const unsigned srcWidth = op->getType()->getScalarSizeInBits();
+				const unsigned destWidth = destVecType->getScalarSizeInBits();
+				if (srcWidth == 1)
+					encodeVectorBooleanExtension(code, op, destWidth);
+				else
+					encodeVectorSignExtension(code, destWidth, srcWidth);
+				break;
+			}
+			if(!isSignedLoad(op))
 			{
 				uint32_t bitWidth = I.getOperand(0)->getType()->getIntegerBitWidth();
 				if (bitWidth < 32)
@@ -3633,6 +3786,12 @@ bool CheerpWasmWriter::compileInlineInstruction(WasmBuffer& code, const Instruct
 		}
 		case Instruction::FPToSI:
 		{
+			if (I.getType()->isVectorTy())
+			{
+				compileOperand(code, I.getOperand(0));
+				encodeVectorFPToInt(code, cast<CastInst>(I), true);
+				break;
+			}
 			// Wasm opcodes traps on invalid values, we need to do an explicit check if requested
 			if(!AvoidWasmTraps)
 			{
@@ -3709,6 +3868,12 @@ bool CheerpWasmWriter::compileInlineInstruction(WasmBuffer& code, const Instruct
 		}
 		case Instruction::FPToUI:
 		{
+			if (I.getType()->isVectorTy())
+			{
+				compileOperand(code, I.getOperand(0));
+				encodeVectorFPToInt(code, cast<CastInst>(I), false);
+				break;
+			}
 			// Wasm opcodes traps on invalid values, we need to do an explicit check if requested
 			if(!AvoidWasmTraps)
 			{
@@ -3798,18 +3963,7 @@ bool CheerpWasmWriter::compileInlineInstruction(WasmBuffer& code, const Instruct
 			compileOperand(code, I.getOperand(0));
 			if (I.getOperand(0)->getType()->isVectorTy())
 			{
-				const FixedVectorType* opType = cast<FixedVectorType>(I.getOperand(0)->getType());
-				const FixedVectorType* resultType = cast<FixedVectorType>(I.getType());
-				assert(opType->getElementType()->isIntegerTy(32));
-				if (resultType->getElementType()->isFloatTy())
-					encodeInst(WasmSIMDOpcode::F32x4_CONVERT_I32x4_S, code);
-				else if (resultType->getElementType()->isDoubleTy())
-					encodeInst(WasmSIMDOpcode::F64x2_CONVERT_LOW_I32x4_S, code);
-				else
-				{
-					llvm::errs() << I << "\n";
-					llvm::report_fatal_error("Instruction not supported");
-				}
+				encodeVectorIntToFP(code, cast<CastInst>(I), true);
 				break;
 			}
 			uint32_t bitWidth = I.getOperand(0)->getType()->getIntegerBitWidth();
@@ -3841,18 +3995,7 @@ bool CheerpWasmWriter::compileInlineInstruction(WasmBuffer& code, const Instruct
 			compileOperand(code, I.getOperand(0));
 			if (I.getOperand(0)->getType()->isVectorTy())
 			{
-				const FixedVectorType* opType = cast<FixedVectorType>(I.getOperand(0)->getType());
-				const FixedVectorType* resultType = cast<FixedVectorType>(I.getType());
-				assert(opType->getElementType()->isIntegerTy(32));
-				if (resultType->getElementType()->isFloatTy())
-					encodeInst(WasmSIMDOpcode::F32x4_CONVERT_I32x4_U, code);
-				else if (resultType->getElementType()->isDoubleTy())
-					encodeInst(WasmSIMDOpcode::F64x2_CONVERT_LOW_I32x4_U, code);
-				else
-				{
-					llvm::errs() << I << "\n";
-					llvm::report_fatal_error("Instruction not supported");
-				}
+				encodeVectorIntToFP(code, cast<CastInst>(I), false);
 				break;
 			}
 			uint32_t bitWidth = I.getOperand(0)->getType()->getIntegerBitWidth();
@@ -3915,9 +4058,13 @@ bool CheerpWasmWriter::compileInlineInstruction(WasmBuffer& code, const Instruct
 		}
 		case Instruction::ZExt:
 		{
-			if (I.getType()->isVectorTy())
+			if (const FixedVectorType* srcVecType = dyn_cast<FixedVectorType>(I.getOperand(0)->getType()))
 			{
 				compileOperand(code, I.getOperand(0));
+				// The source and the destination use the same lanes, but the part of the
+				// lane above the source element is not defined. A boolean has all the bits
+				// of its element set for true, and keeps the low one.
+				encodeVectorElementMask(code, srcVecType->getNumElements(), srcVecType->getScalarSizeInBits());
 				break;
 			}
 			compileUnsignedInteger(code, I.getOperand(0));
@@ -3953,19 +4100,32 @@ bool CheerpWasmWriter::compileInlineInstruction(WasmBuffer& code, const Instruct
 			compileOperand(code, svi.getOperand(0));
 			compileOperand(code, svi.getOperand(1));
 			encodeInst(WasmSIMDOpcode::I8x16_SHUFFLE, code);
-			const FixedVectorType* vecType = cast<FixedVectorType>(svi.getOperand(0)->getType());
-			int numElements = vecType->getNumElements();
-			int scaleFactor = 16 / numElements;
-			for (int i = 0; i < numElements; i++)
+			// A vector with fewer than 128 bits keeps each element in the low bits of a
+			// lane of 128 / N bits. The result can have a different number of elements
+			// than the operands, and then lanes of a different size: each element moves
+			// from its lane in the operands to its lane in the result.
+			const FixedVectorType* opType = cast<FixedVectorType>(svi.getOperand(0)->getType());
+			const FixedVectorType* resType = cast<FixedVectorType>(svi.getType());
+			const unsigned opLaneBytes = 16 / opType->getNumElements();
+			const unsigned resLaneBytes = 16 / resType->getNumElements();
+			const bool isBoolean = resType->getScalarSizeInBits() == 1;
+			for (unsigned i = 0; i < 16; i++)
 			{
-				for (int j = 0; j < scaleFactor; j++)
+				const unsigned byte = i % resLaneBytes;
+				const int maskValue = svi.getMaskValue(i / resLaneBytes);
+				// The lanes of the second operand follow the ones of the first.
+				// An undefined element and the part of a lane above the element can be anything.
+				unsigned result = 0;
+				if (maskValue != llvm::UndefMaskElem)
 				{
-					int result = svi.getMaskValue(i) * scaleFactor + j;
-					if (svi.getMaskValue(i) == llvm::UndefMaskElem)
-						result = 0;
-					assert(result < 32 && result >= 0);
-					code << static_cast<char>(result);
+					// A comparison always sets the low byte, the rest depends on the compared type
+					if (isBoolean)
+						result = maskValue * opLaneBytes;
+					else if (byte < opLaneBytes)
+						result = maskValue * opLaneBytes + byte;
 				}
+				assert(result < 32);
+				code << static_cast<char>(result);
 			}
 			break;
 		}
@@ -4092,10 +4252,16 @@ void CheerpWasmWriter::compileLocalStore(WasmBuffer& code, const llvm::Value* v,
 		else
 			report_fatal_error("Unsupported value type in the locals stack");
 	};
+	llvm::Type* valueType = v->getType();
+	// A slot is 8 bytes and cannot hold a vector, and the CheerpOS interpreter cannot deal with
+	// v128 anyway, so vectors are not stored. This only matters if the function is stopped at
+	// a fork while a vector is live. The proper fix needs wider slots, or to keep such vectors
+	// in the linear stack.
+	if(valueType->isVectorTy())
+		return;
 	// We might be in the middle of rendering another instruction, with its operands on the stack.
 	// Make sure the values are loaded from their locals
 	teeLocals.addIndentation(code);
-	llvm::Type* valueType = v->getType();
 	if(const Argument* arg = dyn_cast<Argument>(v))
 	{
 		encodeInst(WasmU32Opcode::GET_LOCAL, localsStackReservedLocal, code);
@@ -4281,10 +4447,14 @@ void CheerpWasmWriter::compileBB(WasmBuffer& code, const BasicBlock& BB, const P
 					const llvm::Instruction* next = cast<Instruction>(op);
 					if (registerize.hasRegisters(next))
 					{
-						const uint32_t ID = registerize.getRegisterId(next, 0, edgeContext);
-						if (lastAssignedToRegister.count(ID))
-							localsDependencies[&*I].insert(lastAssignedToRegister[ID]);
-						getLocalFromRegister[ID].push_back(&*I);
+						// An aggregate has a register for each element. We do not track which
+						// elements are actually read, so we consider all of them
+						for (const uint32_t ID : registerize.getAllRegisterIds(next, edgeContext))
+						{
+							if (lastAssignedToRegister.count(ID))
+								localsDependencies[&*I].insert(lastAssignedToRegister[ID]);
+							getLocalFromRegister[ID].push_back(&*I);
+						}
 					}
 					else
 						queue.push_back(next);
@@ -4298,28 +4468,30 @@ void CheerpWasmWriter::compileBB(WasmBuffer& code, const BasicBlock& BB, const P
 		{
 			assert(!isInlineable(*I));
 
-			const uint32_t ID = registerize.getRegisterId(&*I, 0, edgeContext);
-
-			std::vector<const llvm::Instruction*> queue(getLocalFromRegister[ID].begin(), getLocalFromRegister[ID].end());
-			while (!queue.empty())
+			// An aggregate assigns a register for each element
+			for (const uint32_t ID : registerize.getAllRegisterIds(&*I, edgeContext))
 			{
-				const llvm::Instruction* curr = queue.back();
-				queue.pop_back();
-				if (!isInlineable(*curr))
-					localsDependencies[&*I].insert(curr);
-				else
+				std::vector<const llvm::Instruction*> queue(getLocalFromRegister[ID].begin(), getLocalFromRegister[ID].end());
+				while (!queue.empty())
 				{
-					for (const User* User : curr->users())
+					const llvm::Instruction* curr = queue.back();
+					queue.pop_back();
+					if (!isInlineable(*curr))
+						localsDependencies[&*I].insert(curr);
+					else
 					{
-						const llvm::Instruction* next = cast<Instruction>(User);
-						if (!isa<PHINode>(next) && next->getParent() == currentBB)
-							queue.push_back(next);
+						for (const User* User : curr->users())
+						{
+							const llvm::Instruction* next = cast<Instruction>(User);
+							if (!isa<PHINode>(next) && next->getParent() == currentBB)
+								queue.push_back(next);
+						}
 					}
 				}
-			}
-			getLocalFromRegister[ID].clear();
+				getLocalFromRegister[ID].clear();
 
-			lastAssignedToRegister[ID] = &*I;
+				lastAssignedToRegister[ID] = &*I;
+			}
 		}
 
 		if(I->getOpcode()==Instruction::PHI)
@@ -4505,10 +4677,7 @@ void CheerpWasmWriter::compileCondition(WasmBuffer& code, const llvm::Value* con
 	if (cond->getType()->isVectorTy() && isa<ICmpInst>(cond))
 	{
 		const ICmpInst* ci = cast<ICmpInst>(cond);
-		compileOperand(code, ci->getOperand(0));
-		compileOperand(code, ci->getOperand(1));
-		CmpInst::Predicate p = ci->getPredicate();
-		encodePredicate(ci->getOperand(0)->getType(), p, code);
+		compileICmp(*ci, ci->getPredicate(), code);
 	}
 	else if(canInvertCond && isa<ICmpInst>(cond))
 	{
@@ -4568,9 +4737,12 @@ void CheerpWasmWriter::compileBranchTable(WasmBuffer& code, const llvm::SwitchIn
 
 	uint32_t bitWidth = si->getCondition()->getType()->getIntegerBitWidth();
 
-	auto getCaseValue = [](const ConstantInt* c, uint32_t bitWidth) -> int64_t
+	// The values are signed for every bit width, as they are in CheerpLowerSwitch.
+	// That pass decides which switches are dense enough to become a table, and the
+	// table we build here must have the size it computed
+	auto getCaseValue = [](const ConstantInt* c) -> int64_t
 	{
-		return bitWidth == 32 ? c->getSExtValue() : c->getZExtValue();
+		return c->getSExtValue();
 	};
 
 	llvm::BasicBlock* defaultDest = si->getDefaultDest();
@@ -4580,7 +4752,7 @@ void CheerpWasmWriter::compileBranchTable(WasmBuffer& code, const llvm::SwitchIn
 	{
 		if (c.getCaseSuccessor() == defaultDest)
 			continue;
-		int64_t curr = getCaseValue(c.getCaseValue(), bitWidth);
+		int64_t curr = getCaseValue(c.getCaseValue());
 		max = std::max(max, curr);
 		min = std::min(min, curr);
 	}
@@ -4602,7 +4774,7 @@ void CheerpWasmWriter::compileBranchTable(WasmBuffer& code, const llvm::SwitchIn
 		{
 			// The value to match for case `i` has index `2*i`
 			auto cv = cast<ConstantInt>(si->getOperand(2*c.first));
-			table.at(getCaseValue(cv, bitWidth) - min) = c.second;
+			table.at(getCaseValue(cv) - min) = c.second;
 		}
 	}
 
@@ -4617,7 +4789,10 @@ void CheerpWasmWriter::compileBranchTable(WasmBuffer& code, const llvm::SwitchIn
 		encodeInst(WasmS32Opcode::I32_CONST, min, code);
 		encodeInst(WasmOpcode::I32_SUB, code);
 	}
-	if (bitWidth != 32 && needsUnsignedTruncation(si->getCondition(), /*asmjs*/true))
+	// The subtraction is an operation on a small integer, so its result needs the
+	// mask like the condition does. We skip it for a positive minimum: the result
+	// is only wrong below the minimum, and there it is beyond the table anyway
+	if (bitWidth != 32 && (min < 0 || needsUnsignedTruncation(si->getCondition(), /*asmjs*/true)))
 	{
 		assert(bitWidth < 32);
 		encodeInst(WasmS32Opcode::I32_CONST, getMaskForBitWidth(bitWidth), code);

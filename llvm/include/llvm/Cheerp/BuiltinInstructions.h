@@ -151,11 +151,16 @@ namespace TypedBuiltinInstr
 	x(llvm::Intrinsic::maxnum, "fmaxf", "fmax") \
 	x(llvm::Intrinsic::minnum, "fminf", "fmin") \
 	x(llvm::Intrinsic::rint, "rintf", "rint") \
+	/* The C library has no roundeven, rint is the same in the default rounding mode */ \
+	x(llvm::Intrinsic::roundeven, "rintf", "rint") \
 	x(llvm::Intrinsic::round, "roundf", "round") \
 	x(llvm::Intrinsic::sin, "sinf", "sin") \
 	x(llvm::Intrinsic::cos, "cosf", "cos") \
 	x(llvm::Intrinsic::nearbyint, "nearbyintf", "nearbyint") \
 	x(llvm::Intrinsic::lround, "lroundf", "lround") \
+	x(llvm::Intrinsic::llround, "llroundf", "llround") \
+	x(llvm::Intrinsic::lrint, "lrintf", "lrint") \
+	x(llvm::Intrinsic::llrint, "llrintf", "llrint") \
 
 inline bool mayBeLoweredInto(const llvm::Function& F)
 {
@@ -169,6 +174,11 @@ LLVM_BUILTINS_TO_LOWER_LIST(TO_BE_LOWERED_INTO)
 
 inline llvm::Function* functionToLowerInto(const llvm::Function& F, llvm::Module& module)
 {
+	// The C library only has the scalar functions. An intrinsic on vectors stays
+	// as it is: SIMDTransform expands the ones that the Wasm writer cannot render.
+	if (F.getReturnType()->isVectorTy())
+		return nullptr;
+
 	// The argument selects the variant, since lround and the like return an integer
 	const bool floatType = F.arg_size() > 0 && F.getFunctionType()->getParamType(0)->isFloatTy();
 	const uint32_t builtinId = F.getIntrinsicID();
@@ -325,9 +335,9 @@ WASM_INTRINSIC_LIST_BUILTIN(WASM_INTRINSIC)
 	case llvm::Intrinsic::rint:
 	case llvm::Intrinsic::nearbyint:
 	case llvm::Intrinsic::lround:
-//	case llvm::Intrinsic::llround:	<-- to be introduced later
-//	case llvm::Intrinsic::lrint:	<-- to be introduced later
-//	case llvm::Intrinsic::llrint:	<-- to be introduced later
+	case llvm::Intrinsic::llround:
+	case llvm::Intrinsic::lrint:
+	case llvm::Intrinsic::llrint:
 		return UNSUPPORTED;
 	default:
 		break;
